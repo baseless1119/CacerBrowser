@@ -73,6 +73,33 @@ fn valid_hash(hash: &str) -> bool {
 pub fn cache(root: &Path) -> PathBuf {
     super::storage_root(&root.to_path_buf()).parent().unwrap_or(root).join("runtime-cache")
 }
+/// Remove old `engine-*`, `python-*`, and `local-venv-*` cache folders that
+/// no longer match the current build's manifest or selected Python.
+/// Never touches `downloads`, `updates`, settings files, or active runtimes.
+pub fn prune_stale_caches(root: &Path) -> usize {
+    let Ok(manifest) = manifest(root) else { return 0; };
+    let cache_dir = cache(root);
+    let Ok(entries) = fs::read_dir(&cache_dir) else { return 0; };
+    let active_engine = engine_dir(root, &manifest);
+    let active_python = python_dir(root, &manifest);
+    let selected = selected_python(root);
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() { continue; }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue; };
+        let is_managed = name.starts_with("engine-")
+            || name.starts_with("python-")
+            || name.starts_with("local-venv-");
+        if !is_managed { continue; }
+        if path == active_engine || path == active_python { continue; }
+        if selected.as_ref().is_some_and(|sel| sel.starts_with(&path)) { continue; }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 pub fn python_dir(root: &Path, manifest: &Manifest) -> PathBuf {
     cache(root).join(format!("python-{}", &manifest.python.sha256[..16]))
 }
@@ -1079,5 +1106,50 @@ mod tests {
         let bad_zip = dir.0.join("other.zip");
         archive(&bad_zip, "bad.ttf", b"nope");
         assert!(operation(|| import_archive(&dir.0, &bad_zip.to_string_lossy())).is_err());
+    }
+
+    #[test]
+    fn prune_stale_caches_keeps_active_and_removes_old_dirs() {
+        let dir = TestDir::new();
+        let runtime_dir = dir.0.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let manifest_json = serde_json::json!({
+            "schema": 2,
+            "engine_id": "a".repeat(64),
+            "python_version": "3.14.7",
+            "python": {"sha256": "b".repeat(64), "size": 1, "unpacked_size": 1,
+                "url": "https://github.com/baseless1119/CacerBrowser/releases/download/runtime-1/python-runtime.zip"},
+            "font_packs": [
+                {"id": "base", "name": "基础字体", "count": 1, "sha256": "c".repeat(64), "size": 1, "unpacked_size": 1,
+                    "url": "https://github.com/baseless1119/CacerBrowser/releases/download/runtime-1/fonts-base.zip"}
+            ],
+            "font_index": {"files": {}}
+        });
+        fs::write(runtime_dir.join("manifest.json"), manifest_json.to_string()).unwrap();
+        let m = manifest(&dir.0).unwrap();
+
+        let c = cache(&dir.0);
+        let active_engine = engine_dir(&dir.0, &m);
+        let active_venv = c.join("local-venv-active1234567890");
+        let stale_engine = c.join("engine-old0000000000000-deadbeef");
+        let stale_python = c.join("python-old0000000000000");
+        let stale_venv = c.join("local-venv-old0000000000000");
+        let downloads = c.join("downloads");
+        for d in [&active_engine, &active_venv, &stale_engine, &stale_python, &stale_venv, &downloads] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let active_py = active_venv.join("Scripts").join("python.exe");
+        fs::create_dir_all(active_py.parent().unwrap()).unwrap();
+        fs::write(&active_py, "py").unwrap();
+        save_selected_python(&dir.0, &active_py).unwrap();
+
+        let removed = prune_stale_caches(&dir.0);
+        assert_eq!(removed, 3);
+        assert!(active_engine.is_dir());
+        assert!(active_venv.is_dir());
+        assert!(downloads.is_dir());
+        assert!(!stale_engine.exists());
+        assert!(!stale_python.exists());
+        assert!(!stale_venv.exists());
     }
 }

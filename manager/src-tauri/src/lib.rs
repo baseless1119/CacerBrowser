@@ -1446,6 +1446,10 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    std::thread::spawn(|| {
+        let root = project_root();
+        let _ = runtime::prune_stale_caches(&root);
+    });
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             list_identities,
