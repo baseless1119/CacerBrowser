@@ -2,12 +2,12 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 
 import { getVersion } from "@tauri-apps/api/app";
 import {
   ClashConfig, CreateRequest, DataOverview, DownloadRecord, EditRequest, ExtensionItem, ExtensionSearchResult, HistoryItem, Identity, ProxyNode, ProxySource,
-  cancelRuntime, clearDownloads, installRuntime, listDownloads, runtimeStatus, setupLocalPython, pickPythonPath, pickDialog, revealPath, type RuntimeStatus,
+  cancelRuntime, clearDownloads, installRuntime, listDownloads, openPath, prepareRuntime, runtimeStatus, setupLocalPython, pickPythonPath, pickDialog, revealPath, type RuntimeStatus,
   checkUpdate, downloadUpdate, updateStatus, cancelUpdate, installUpdate, type UpdateInfo, type UpdateStatus,
   saveDownloadSettings, downloadSettings, testDownloadProxy, importRuntimeArchive, openRuntimeDownloadsDir, fontOverview, type FontOverview,
   clashConfigs, cloneIdentity, createIdentity, dataOverview, deleteIdentity, editIdentity, environmentCheck,
   exportAllData, exportCookies, exportPack, extImport, extInstall, extList, extRemove, extSearch, importAllData, importCookies, importPack, launchHistory, launchIdentity, listIdentities, openDataDir,
-  proxyDelete, proxyImport, proxyNodes, proxyRename, proxySetCore, proxySources, rebuildIdentity, reorderIdentities, stopIdentity, stopAllIdentities, type EnvironmentCheck,
+  proxyDelete, proxyImport, proxyNodes, proxyRefresh, proxyRename, proxySetCore, proxySources, rebuildIdentity, reorderIdentities, stopIdentity, stopAllIdentities, type EnvironmentCheck,
 } from "./api";
 import {
   APP_ICON, COUNTRY_OPTIONS, CREATE_PRESETS, DOWNLOAD_ROUTES_FAILED, EVENT_LABEL, EXT_SOURCE_LABEL, OS_ICONS, OS_LABELS, VIEW_LABEL,
@@ -99,14 +99,14 @@ export default function App() {
   const environmentRef = useRef<EnvironmentCheck | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Fonts (both dedicated view & in-place launch prompt)
+  // Fonts (dedicated view) & download proxy
   const [fontPlan, setFontPlan] = useState<FontOverview | null>(null);
   const [fontCountry, setFontCountry] = useState("");
-  const [fontIdentity, setFontIdentity] = useState("");
+  const [fontIdentity, setFontIdentity] = useState("__all__");
   const [selectedFonts, setSelectedFonts] = useState<string[]>([]);
   const [fontLoading, setFontLoading] = useState(false);
   const fontRequest = useRef(0);
-  const [fontLaunchPrompt, setFontLaunchPrompt] = useState<{ id: string; name: string; plan: FontOverview } | null>(null);
+  const [savedDownloadProxy, setSavedDownloadProxy] = useState("");
 
   // Proxy, Extensions, Data, History
   const [proxySourceList, setProxySourceList] = useState<ProxySource[]>([]);
@@ -135,10 +135,18 @@ export default function App() {
     checkEnvironment();
     checkUpdate().then((info) => { if (info.available) setUpdate(info); }).catch(() => {});
     getVersion().then(setAppVersion).catch(() => {});
+    downloadSettings().then((s) => setSavedDownloadProxy(s.proxy || "")).catch(() => {});
   }, []);
   useEffect(() => {
     if (view === "fonts") loadFontPlan();
   }, [view, fontCountry, fontIdentity]);
+  useEffect(() => {
+    if (view !== "downloads" || !hasActive) return;
+    const timer = setInterval(() => {
+      if (!document.hidden && !runtimeBusyRef.current) void loadDownloads();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [view, hasActive]);
   useEffect(() => {
     const timer = setInterval(() => {
       if (!document.hidden && !runtimeBusyRef.current) refresh();
@@ -220,7 +228,7 @@ export default function App() {
       environmentRef.current = result;
       setEnvironment(result);
       if (!result.python_detected) setManualOpen(true);
-      if (result.ready) { await refresh(true); await loadExtensions(); }
+      if (result.ready) { await refresh(true); await loadExtensions(); await loadDownloads(); }
       return result;
     } catch (e) {
       setEnvironment(null);
@@ -277,6 +285,7 @@ export default function App() {
     }
     try {
       await saveDownloadSettings({ proxy, mirror: "" });
+      setSavedDownloadProxy(proxy);
       setShowProxy(false);
       setProxyCheck(null);
       const retry = proxyRetry.current;
@@ -312,10 +321,30 @@ export default function App() {
       dialogs.showError(e, "导入离线包失败");
     }
   }
+  async function testProxyResult(raw: string): Promise<{ ok: boolean; text: string }> {
+    const target = raw.trim();
+    if (!target) return { ok: false, text: "请先填写代理地址" };
+    try {
+      const res = await testDownloadProxy(target);
+      return { ok: true, text: `代理可用（响应 ${res.latency_ms} ms）` };
+    } catch (e) {
+      return { ok: false, text: cleanError(e) };
+    }
+  }
+  async function saveDownloadProxySetting(proxy: string) {
+    try {
+      await saveDownloadSettings({ proxy, mirror: "" });
+      setSavedDownloadProxy(proxy);
+      dialogs.showToast(proxy ? "已保存下载代理" : "已清除下载代理");
+    } catch (e) {
+      dialogs.showError(e, "代理格式无效");
+    }
+  }
   async function clearDownloadProxy() {
     try {
       await saveDownloadSettings({ proxy: "", mirror: "" });
-      dialogs.showToast("已重置下载代理");
+      setSavedDownloadProxy("");
+      dialogs.showToast("已清除下载代理");
     } catch (e) { dialogs.showError(e); }
   }
 
@@ -364,12 +393,12 @@ export default function App() {
     }
   }
 
-  function setupRuntime(kind: "python" | "fonts", fontIds: string[] = [], proxyOverride?: string) {
+  function setupRuntime(kind: "python" | "fonts", fontIds: string[] = [], proxyOverride?: string, initialMessage?: string) {
     if (kind === "fonts") {
       setFailedFontIds(fontIds);
     }
     return runRuntimeTask(
-      "正在准备下载…",
+      initialMessage || "正在准备下载…",
       () => installRuntime(kind, proxyOverride ?? "", fontIds).then(() => {}),
       {
         onSuccess: async () => {
@@ -380,7 +409,24 @@ export default function App() {
         errorTitle: kind === "python" ? "运行时安装失败" : "字体下载失败",
         failKind: kind,
         proxyOverride,
-        retryWithProxy: (retryProxy) => { void setupRuntime(kind, fontIds, retryProxy); },
+        retryWithProxy: (retryProxy) => { void setupRuntime(kind, fontIds, retryProxy, initialMessage); },
+      },
+    );
+  }
+
+  function prepareAllRuntime(proxyOverride?: string) {
+    return runRuntimeTask(
+      "正在一键配置运行环境…",
+      () => prepareRuntime(proxyOverride ?? "").then(() => {}),
+      {
+        onSuccess: async () => {
+          await checkEnvironment();
+          dialogs.showToast("运行环境已全部就绪，现在可以创建并启动浏览器");
+        },
+        errorTitle: "运行环境配置失败",
+        failKind: environmentRef.current?.python_detected ? "local-python" : "python",
+        proxyOverride,
+        retryWithProxy: (retryProxy) => { void prepareAllRuntime(retryProxy); },
       },
     );
   }
@@ -428,6 +474,7 @@ export default function App() {
     try {
       await downloadUpdate();
       window.clearInterval(timer);
+      if (!(await ensureAllStopped("安装更新"))) return;
       setUpdateState({ busy: true, message: "下载完成，正在启动安装程序…", downloaded: update.size, total: update.size });
       await installUpdate();
       dialogs.showToast("安装程序已启动，Cacer 即将退出完成更新", "info");
@@ -463,16 +510,6 @@ export default function App() {
     }
   }
 
-  async function confirmFontDownloadAndLaunch() {
-    if (!fontLaunchPrompt) return;
-    const { id, plan } = fontLaunchPrompt;
-    setFontLaunchPrompt(null);
-    const neededIds = plan.packs.filter((pack) => pack.required && !pack.cached).map((pack) => pack.id);
-    if (await setupRuntime("fonts", neededIds)) {
-      await withBusy(`launch-${id}`, () => launchIdentity(id), "启动失败");
-    }
-  }
-
   async function browsePython(kind: "dir" | "file", autoSetup = false) {
     if (runtimeBusyRef.current) return;
     try {
@@ -490,15 +527,21 @@ export default function App() {
 
   async function launchPrepared(id: string) {
     if (!environmentRef.current?.ready) {
-      await dialogs.showMessage({ tone: "warning", title: "运行环境未就绪", message: "请先完成 Python 依赖配置，再启动浏览器环境。" });
-      openSettings("runtime");
-      return;
+      const ok = await prepareAllRuntime();
+      if (!ok || !environmentRef.current?.ready) return;
     }
     const plan = await fontOverview(id);
     if (!plan.ready) {
       const target = identities.find((it) => it.id === id);
-      setFontLaunchPrompt({ id, name: target?.name || id, plan });
-      return;
+      const label = target?.name || id;
+      const neededIds = plan.packs.filter((pack) => pack.required && !pack.cached).map((pack) => pack.id);
+      const ok = await setupRuntime(
+        "fonts",
+        neededIds,
+        undefined,
+        `正在为「${label}」准备配套字体，完成后自动启动…`,
+      );
+      if (!ok) return;
     }
     await launchIdentity(id);
   }
@@ -509,6 +552,7 @@ export default function App() {
       void dialogs.showMessage({ tone: "warning", title: "浏览器引擎缺失", message: "浏览器引擎随安装包提供，请重新运行当前版本的安装程序修复。" });
       return;
     }
+    if (action === "prepare") { void prepareAllRuntime(); return; }
     if (action === "local-python") { void setupLocalRuntime(); return; }
     if (action === "pick-dir") { void browsePython("dir", true); return; }
     setManualOpen(true);
@@ -657,6 +701,10 @@ export default function App() {
 
   function openDataFolder() { openDataDir().catch((e) => dialogs.showError(e)); }
   function openCreate() {
+    if (!environmentRef.current?.ready) {
+      dialogs.showToast("请先点击「一键配置运行环境」完成初始化", "warning");
+      return;
+    }
     if (busyRef.current.has("create")) return;
     loadNodes("", false);
     setForm(loadCreateDefaults());
@@ -735,6 +783,18 @@ export default function App() {
       .catch((e) => dialogs.showError(e, "修改备注失败"))
       .finally(() => setSubBusy(null));
   }
+  async function refreshSource(source: ProxySource) {
+    setSubBusy(`正在更新订阅「${source.label}」…`);
+    try {
+      const result = await proxyRefresh(source.name);
+      await loadProxy();
+      dialogs.showToast(`已更新「${result.label}」（${result.count} 个节点）`);
+    } catch (e) {
+      dialogs.showError(e, "更新订阅失败");
+    } finally {
+      setSubBusy(null);
+    }
+  }
   async function removeSource(source: ProxySource) {
     const { confirmed } = await dialogs.showConfirm({
       title: "删除代理订阅",
@@ -812,7 +872,21 @@ export default function App() {
     if (!extLoaded) void loadExtensions();
   }
 
+  async function ensureStopped(target: Identity, actionLabel: string): Promise<boolean> {
+    if (!target.running && target.status !== "starting") return true;
+    const { confirmed } = await dialogs.showConfirm({
+      title: `「${target.name || target.id}」正在运行`,
+      message: `${actionLabel}前需要先停止该浏览器。是否立即停止并继续？`,
+      confirmLabel: "停止并继续",
+      danger: true,
+    });
+    if (!confirmed) return false;
+    await withBusy(`stop-${target.id}`, async () => { await stopIdentity(target.id); }, "停止失败");
+    return true;
+  }
+
   async function exportTarget(target: Identity) {
+    if (!(await ensureStopped(target, "导出身份"))) return;
     let output: string | null;
     try {
       output = await pickDialog({
@@ -860,6 +934,7 @@ export default function App() {
   }
 
   async function importCookiesTarget(target: Identity) {
+    if (!(await ensureStopped(target, "导入 Cookie"))) return;
     let chosen: string | null;
     try {
       chosen = await pickDialog({
@@ -878,6 +953,10 @@ export default function App() {
   }
 
   async function importIdentityFile() {
+    if (!environmentRef.current?.ready) {
+      dialogs.showToast("请先点击「一键配置运行环境」完成初始化", "warning");
+      return;
+    }
     let chosen: string | null;
     try {
       chosen = await pickDialog({
@@ -981,6 +1060,7 @@ export default function App() {
   }
 
   async function cloneTarget(target: Identity) {
+    if (!(await ensureStopped(target, "复制环境"))) return;
     const result = await dialogs.showPrompt({
       title: "复制为新环境",
       fields: [{ key: "name", label: "新环境名称", defaultValue: `${target.name}-副本`, required: true }],
@@ -1026,6 +1106,7 @@ export default function App() {
   }
 
   async function remove(it: Identity) {
+    if (!(await ensureStopped(it, "删除环境"))) return;
     const { confirmed, checked } = await dialogs.showConfirm({
       title: "删除环境",
       message: `确定删除「${it.name}」吗？`,
@@ -1064,7 +1145,7 @@ export default function App() {
   }
 
   const valid = form.name.trim().length > 0 && (netChoice === "direct" || (netChoice === "sub" ? !!form.proxy_source && !!form.proxy_node : !!form.proxy_server?.trim()));
-  const editBusy = !!editTarget && ["cookies", "export", "clone", "edit"].some((action) => busy.has(`${action}-${editTarget.id}`));
+  const editBusy = !!editTarget && ["cookies", "cookies-import", "export", "clone", "edit"].some((action) => busy.has(`${action}-${editTarget.id}`));
   const editLive = !!editTarget?.running || editTarget?.status === "starting";
   const editValid = (editForm.name ?? "").trim().length > 0 && (editLive || editNetChoice === "direct" || (editNetChoice === "sub" ? !!editForm.proxy_source && !!editForm.proxy_node : !!(editForm.proxy_server ?? "").trim()));
 
@@ -1081,7 +1162,7 @@ export default function App() {
           <a className={`nav-item ${view === "environments" ? "active" : ""}`} onClick={() => setView("environments")}><Icon>▦</Icon>浏览器环境<span className="nav-count">{identities.length}</span></a>
           <a className={`nav-item ${view === "proxy" ? "active" : ""}`} onClick={() => setView("proxy")}><Icon>⌁</Icon>代理管理</a>
           <a className={`nav-item ${view === "extensions" ? "active" : ""}`} onClick={() => setView("extensions")}><Icon>⧩</Icon>扩展中心<span className="nav-count">{extItems.length}</span></a>
-          <a className={`nav-item ${view === "downloads" ? "active" : ""}`} onClick={() => setView("downloads")}><Icon>↓</Icon>下载记录</a>
+          <a className={`nav-item ${view === "downloads" ? "active" : ""}`} onClick={() => setView("downloads")}><Icon>↓</Icon>下载记录{downloads.length > 0 && <span className="nav-count">{downloads.length}</span>}</a>
           <a className={`nav-item ${view === "history" ? "active" : ""}`} onClick={() => setView("history")}><Icon>◷</Icon>启动记录</a>
           <div className="nav-group-title second">系统</div>
           <a className={`nav-item ${view === "fonts" ? "active" : ""}`} onClick={() => setView("fonts")}><Icon>文</Icon>字体库</a>
@@ -1120,18 +1201,29 @@ export default function App() {
 
         <div className="content">
           {environment && !environment.ready && view !== "settings" && (
-            <div className="banner warning env-banner">
-              <div className="env-banner-body">
-                <div className="env-banner-head">
-                  <strong>运行环境未就绪</strong>
-                  <button className="env-recheck" onClick={checkEnvironment} disabled={runtimeBusy}>重新检查</button>
-                </div>
-                <EnvChecks checks={environment.checks} pythonDetected={environment.python_detected} onAction={handleEnvAction} busy={runtimeBusy} />
+            <section className="panel panel-pad" style={{ marginBottom: 16 }}>
+              <div className="section-title-row block-title-row">
+                <h3 className="block-title">首次使用 · 一键配置运行环境</h3>
+                <button className="secondary compact-btn" onClick={checkEnvironment} disabled={runtimeBusy || checkingEnvironment}>重新检查</button>
               </div>
-            </div>
+              <p className="dialog-text" style={{ margin: "6px 0 14px" }}>
+                {environment.python_detected
+                  ? "已检测到本机 Python，点击下方按钮即可自动配置独立依赖与基础字体，完成后即可创建并启动浏览器。"
+                  : "当前电脑未检测到 Python，点击下方按钮将自动下载独立运行时与基础字体，无需手动安装 Python。"}
+              </p>
+              <div className="settings-actions" style={{ marginBottom: 14 }}>
+                <button className="primary large" disabled={runtimeBusy} onClick={() => void prepareAllRuntime()}>
+                  一键配置运行环境
+                </button>
+                <button className="secondary" disabled={runtimeBusy} onClick={() => openSettings("runtime")}>
+                  高级设置 / 选择本地 Python
+                </button>
+              </div>
+              <EnvChecks checks={environment.checks} pythonDetected={environment.python_detected} onAction={handleEnvAction} busy={runtimeBusy} />
+            </section>
           )}
 
-          {view === "environments" && (
+          {view === "environments" && (!environment || environment.ready) && (
             <EnvironmentsView
               identities={identities}
               busy={busy}
@@ -1180,11 +1272,15 @@ export default function App() {
               guideText={guideText}
               copied={copied}
               onEnvAction={handleEnvAction}
+              onPrepareAll={() => void prepareAllRuntime()}
               onSetupLocal={() => void setupLocalRuntime()}
               onBrowsePython={browsePython}
               onApplyPython={applyPython}
               onOpenFonts={() => setView("fonts")}
               onRecheckEnv={checkEnvironment}
+              downloadProxy={savedDownloadProxy}
+              onSaveDownloadProxy={saveDownloadProxySetting}
+              onTestDownloadProxy={testProxyResult}
               onResetProxy={clearDownloadProxy}
               onCopyGuide={copyGuide}
               onDownloadStandalone={() => void setupRuntime("python")}
@@ -1242,7 +1338,7 @@ export default function App() {
               </div>
               <section className="panel font-panel">
                 <div className="grid">
-                  <label><span>按环境检查</span><select value={fontIdentity} disabled={runtimeBusy} onChange={(e) => { setFontPlan(null); setFontIdentity(e.target.value); setFontCountry(""); }}><option value="">选择环境…</option>{identities.map((it) => <option key={it.id} value={it.id}>{it.name || it.id} · {it.country} · {OS_LABELS[it.os] ?? it.os}</option>)}</select></label>
+                  <label><span>按环境检查</span><select value={fontIdentity} disabled={runtimeBusy} onChange={(e) => { setFontPlan(null); setFontIdentity(e.target.value); setFontCountry(""); }}><option value="__all__">全部环境汇总</option><option value="">仅公共基础字体</option>{identities.map((it) => <option key={it.id} value={it.id}>{it.name || it.id} · {it.country} · {OS_LABELS[it.os] ?? it.os}</option>)}</select></label>
                   <label><span>按国家 / 地区预下载</span><select value={fontCountry} disabled={runtimeBusy} onChange={(e) => { setFontPlan(null); setFontCountry(e.target.value); setFontIdentity(""); }}>{COUNTRY_OPTIONS.map(([value, label]) => <option key={value} value={value}>{value ? label : "仅公共字体"}</option>)}</select></label>
                 </div>
                 {fontLoading && <div className="form-progress">正在读取环境的字体需求…</div>}
@@ -1287,7 +1383,7 @@ export default function App() {
                 </SectionTitle>
                 {proxySourceList.length === 0
                   ? <div className="empty-mini compact-empty">暂无订阅</div>
-                  : <div className="sub-list">{proxySourceList.map((s) => <div className="sub-row" key={s.name}><div className="sub-info"><strong>{s.label}</strong><span>{s.nodes} 个节点 · {s.updated_at}</span></div><div className="row-actions"><button className="secondary" onClick={() => renameSource(s)} disabled={!!subBusy}>备注</button><button className="more-action danger-text" onClick={() => removeSource(s)} disabled={!!subBusy}>删除</button></div></div>)}</div>}
+                  : <div className="sub-list">{proxySourceList.map((s) => <div className="sub-row" key={s.name}><div className="sub-info"><strong>{s.label}</strong><span>{s.nodes} 个节点 · {s.updated_at}</span></div><div className="row-actions">{s.url && <button className="secondary" onClick={() => void refreshSource(s)} disabled={!!subBusy}>更新订阅</button>}<button className="secondary" onClick={() => renameSource(s)} disabled={!!subBusy}>备注</button><button className="more-action danger-text" onClick={() => removeSource(s)} disabled={!!subBusy}>删除</button></div></div>)}</div>}
                 <div className="settings-actions">
                   <button className="secondary" onClick={() => importBy("file")} disabled={!!subBusy}>导入本地文件</button>
                   <button className="secondary" onClick={() => importBy("url")} disabled={!!subBusy}>订阅链接</button>
@@ -1358,6 +1454,7 @@ export default function App() {
               items={downloads}
               onRefresh={loadDownloads}
               onClear={handleClearDownloads}
+              onOpen={(p) => openPath(p).catch((e) => dialogs.showError(e))}
               onReveal={(p) => revealPath(p).catch((e) => dialogs.showError(e))}
             />
           )}
@@ -1402,6 +1499,7 @@ export default function App() {
             netChoice={netChoice}
             sources={proxySourceList}
             nodes={subNodes}
+            proxyCoreFound={proxyCore?.found}
             onChange={(patch) => setForm({
               ...form,
               ...(patch.name !== undefined && { name: patch.name }),
@@ -1416,6 +1514,8 @@ export default function App() {
             onNetChoice={setNetChoice}
             onSelectSource={(src) => chooseSubSource(src, false)}
             onImportSubscription={() => void importBy("url")}
+            onOpenProxySettings={() => { setShowCreate(false); setView("proxy"); }}
+            onTestProxy={testProxyResult}
           />
           <div className="modal-footer">
             <button className="secondary" disabled={busy.has("create")} onClick={() => setShowCreate(false)}>取消</button>
@@ -1443,6 +1543,7 @@ export default function App() {
             locked={editLive}
             sources={proxySourceList}
             nodes={editSubNodes}
+            proxyCoreFound={proxyCore?.found}
             onChange={(patch) => setEditForm({
               ...editForm,
               ...(patch.name !== undefined && { name: patch.name }),
@@ -1457,6 +1558,8 @@ export default function App() {
             onNetChoice={setEditNetChoice}
             onSelectSource={(src) => chooseSubSource(src, true)}
             onImportSubscription={() => void importBy("url")}
+            onOpenProxySettings={() => { setEditTarget(null); setView("proxy"); }}
+            onTestProxy={testProxyResult}
           />
           <section className="edit-section">
             <SectionTitle tip="开关仅在下一次启动时决定是否加载该扩展，不重建环境指纹，不影响 Cookie 与登录状态。">
@@ -1469,38 +1572,14 @@ export default function App() {
           <div className="modal-footer edit-footer">
             <div className="edit-transfer-actions">
               <PendingButton className="secondary" onClick={() => exportCookiesTarget(editTarget)} disabled={editBusy} busy={busy.has(`cookies-${editTarget.id}`)} idle="导出 Cookie" pending="导出中…" />
-              <PendingButton className="secondary" onClick={() => importCookiesTarget(editTarget)} disabled={editBusy || editTarget.running || editTarget.status === "starting"} busy={busy.has(`cookies-import-${editTarget.id}`)} idle="导入 Cookie" pending="导入中…" />
-              <PendingButton className="secondary" onClick={() => exportTarget(editTarget)} disabled={editLive || editBusy} busy={busy.has(`export-${editTarget.id}`)} idle="导出身份" pending="导出中…" />
-              <PendingButton className="secondary" onClick={() => cloneTarget(editTarget)} disabled={editLive || editBusy} busy={busy.has(`clone-${editTarget.id}`)} idle="复制为新环境" pending="复制中…" />
+              <PendingButton className="secondary" onClick={() => importCookiesTarget(editTarget)} disabled={editBusy} busy={busy.has(`cookies-import-${editTarget.id}`)} idle="导入 Cookie" pending="导入中…" />
+              <PendingButton className="secondary" onClick={() => exportTarget(editTarget)} disabled={editBusy} busy={busy.has(`export-${editTarget.id}`)} idle="导出身份" pending="导出中…" />
+              <PendingButton className="secondary" onClick={() => cloneTarget(editTarget)} disabled={editBusy} busy={busy.has(`clone-${editTarget.id}`)} idle="复制为新环境" pending="复制中…" />
             </div>
             <div className="edit-save-actions">
               <button className="secondary" disabled={editBusy} onClick={() => setEditTarget(null)}>取消</button>
               <PendingButton className="primary" disabled={editBusy || !editValid} busy={busy.has(`edit-${editTarget.id}`)} onClick={saveEdit} idle="保存修改" pending="保存中…" />
             </div>
-          </div>
-        </Modal>
-      )}
-
-      {fontLaunchPrompt && (
-        <Modal title="补齐环境所需字体" onClose={() => setFontLaunchPrompt(null)}>
-          <p className="dialog-text">
-            启动「{fontLaunchPrompt.name}」前需要下载以下配套字体（共 {formatSize(fontLaunchPrompt.plan.missing_size)}），下载后所有环境均可复用：
-          </p>
-          <div className="sub-list">
-            {fontLaunchPrompt.plan.packs.filter((p) => p.required && !p.cached).map((pack) => (
-              <div className="sub-row" key={pack.id}>
-                <div className="sub-info">
-                  <strong>{pack.name}</strong>
-                  <span>{pack.count ? `${pack.count} 个文件 · ` : ""}{formatSize(pack.size)}</span>
-                </div>
-                <span className="font-missing">需要下载</span>
-              </div>
-            ))}
-          </div>
-          <div className="modal-footer">
-            <button className="secondary" onClick={() => setFontLaunchPrompt(null)}>取消</button>
-            <button className="secondary" onClick={() => { setFontIdentity(fontLaunchPrompt.id); setFontLaunchPrompt(null); setView("fonts"); }}>前往字体库</button>
-            <button className="primary" disabled={runtimeBusy} onClick={confirmFontDownloadAndLaunch}>下载并启动</button>
           </div>
         </Modal>
       )}

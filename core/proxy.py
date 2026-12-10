@@ -53,10 +53,38 @@ def subscriptions_dir(root: Path) -> Path:
 
 
 LABELS_FILE = "labels.json"
+URLS_FILE = "urls.json"
 
 
 def _labels_path(root: Path) -> Path:
     return subscriptions_dir(root) / LABELS_FILE
+
+
+def _urls_path(root: Path) -> Path:
+    return subscriptions_dir(root) / URLS_FILE
+
+
+def load_urls(root: Path) -> Dict[str, str]:
+    path = _urls_path(root)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(key): str(value) for key, value in data.items() if str(value).strip()}
+
+
+def _save_urls(root: Path, urls: Dict[str, str]) -> None:
+    try:
+        write_text_atomic(
+            _urls_path(root),
+            json.dumps(urls, ensure_ascii=False, indent=2),
+        )
+    except OSError:
+        pass
 
 
 def load_labels(root: Path) -> Dict[str, str]:
@@ -268,14 +296,40 @@ def import_subscription(
             labels = load_labels(root)
             labels[file_name] = label_text
             _save_labels(root, labels)
+        if kind == "url":
+            urls = load_urls(root)
+            urls[file_name] = value
+            _save_urls(root, urls)
     return {
         "name": file_name,
         "label": label_text or Path(file_name).stem,
         "path": str(target),
+        "url": value if kind == "url" else "",
         "updated_at": _mtime(target),
         "nodes": nodes,
         "count": len(nodes),
     }
+
+
+def refresh_source(root: Path, name: str, *, commit_lock=None) -> Dict[str, Any]:
+    """Re-fetch a URL-imported subscription in place, keeping its filename and label."""
+    file_name = Path(name).name
+    path = subscriptions_dir(root) / file_name
+    if not path.is_file():
+        raise ValueError(f"订阅不存在：{name}")
+    urls = load_urls(root)
+    url = (urls.get(file_name) or "").strip()
+    if not url:
+        raise ValueError("该订阅是本地文件导入的，没有可更新的订阅链接")
+    labels = load_labels(root)
+    return import_subscription(
+        root,
+        kind="url",
+        value=url,
+        name=file_name,
+        label=labels.get(file_name, ""),
+        commit_lock=commit_lock,
+    )
 
 
 def _mtime(path: Path) -> str:
@@ -287,6 +341,7 @@ def _mtime(path: Path) -> str:
 
 def list_sources(root: Path) -> List[Dict[str, Any]]:
     labels = load_labels(root)
+    urls = load_urls(root)
     out: List[Dict[str, Any]] = []
     for path in sorted(subscriptions_dir(root).glob("*")):
         if path.suffix.lower() not in (".yaml", ".yml") or not path.is_file():
@@ -300,6 +355,7 @@ def list_sources(root: Path) -> List[Dict[str, Any]]:
             "name": path.name,
             "label": labels.get(path.name, path.stem),
             "path": str(path),
+            "url": urls.get(path.name, ""),
             "updated_at": _mtime(path),
             "nodes": count,
         })
@@ -321,6 +377,9 @@ def delete_source(root: Path, name: str) -> Dict[str, Any]:
     labels = load_labels(root)
     if labels.pop(path.name, None) is not None:
         _save_labels(root, labels)
+    urls = load_urls(root)
+    if urls.pop(path.name, None) is not None:
+        _save_urls(root, urls)
     return {"deleted": path.name}
 
 

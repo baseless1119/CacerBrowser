@@ -39,6 +39,7 @@ export interface ProxySource {
   name: string;
   label: string;
   path: string;
+  url?: string;
   updated_at: string;
   nodes: number;
 }
@@ -62,6 +63,7 @@ export interface ImportedSubscription {
   name: string;
   label: string;
   path: string;
+  url?: string;
   nodes: ProxyNode[];
   count: number;
 }
@@ -70,6 +72,7 @@ export interface ClashConfig {
   name: string;
   file: string;
   path: string;
+  url?: string;
   nodes: number;
 }
 
@@ -120,6 +123,9 @@ export async function selectPython(path: string): Promise<EnvironmentCheck> {
 export async function setupLocalPython(path?: string | null, proxy = ""): Promise<{ path: string; environment: EnvironmentCheck }> {
   return invoke("setup_local_python", { path: path?.trim() || null, proxy });
 }
+export async function prepareRuntime(proxy = ""): Promise<{ environment: EnvironmentCheck }> {
+  return invoke("prepare_runtime", { proxy });
+}
 export async function pickPythonPath(kind: "dir" | "file"): Promise<string | null> {
   return invoke("pick_python_path", { kind });
 }
@@ -142,11 +148,15 @@ export async function pickDialog(options: PickDialogOptions): Promise<string | n
 export async function revealPath(path: string): Promise<void> {
   return invoke("reveal_path", { path });
 }
+export async function openPath(path: string): Promise<void> {
+  return invoke("open_path", { path });
+}
 
 export interface DownloadRecord {
   id: string;
   filename: string;
   path: string;
+  url?: string;
   directory: string;
   size: number;
   identity_id: string;
@@ -315,6 +325,10 @@ export async function proxyRename(source: string, label: string): Promise<{ name
 
 export async function proxyDelete(source: string): Promise<void> {
   await invoke("proxy_delete", { source });
+}
+
+export async function proxyRefresh(source: string): Promise<ImportedSubscription> {
+  return await invoke<ImportedSubscription>("proxy_refresh", { source });
 }
 
 export async function proxySetCore(path: string): Promise<ProxyCore> {

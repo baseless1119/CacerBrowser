@@ -797,6 +797,67 @@ async fn setup_local_python(path: Option<String>, proxy: String) -> Result<Value
     }).await.map_err(|e| e.to_string())?
 }
 
+/// One-click full runtime initialization:
+/// 1) Ensure Python + dependencies (prefer local Python >=3.10 venv; if absent or
+///    pip fails on packaged builds, fall back to downloading standalone python-runtime.zip).
+/// 2) Ensure the base font pack is installed on packaged builds so the first launch
+///    doesn't hit another setup gate for basic UI glyphs.
+#[tauri::command]
+async fn prepare_runtime(proxy: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime::operation(|| {
+            let root = project_root();
+            let env = environment_check_sync()?;
+            let py_ready = env["ready"].as_bool().unwrap_or(false);
+            let has_manifest = runtime::manifest(&root).is_ok();
+
+            if !py_ready {
+                let mut configured = false;
+                if best_local_python(&root).is_some() {
+                    runtime::progress("步骤 1/2：正在复用本机 Python 配置依赖…", 0, 0);
+                    match runtime::setup_local_python(&root, None, &proxy) {
+                        Ok(_) => { configured = true; }
+                        Err(err) => {
+                            runtime::cancelled()?;
+                            if !has_manifest {
+                                return Err(err);
+                            }
+                            runtime::progress("本机 Python 配置失败，改为下载独立运行时…", 0, 0);
+                        }
+                    }
+                }
+                if !configured {
+                    if !has_manifest {
+                        return Err("未检测到本机 Python，且当前开发环境无独立运行时包".into());
+                    }
+                    runtime::progress("步骤 1/2：正在下载独立 Python 运行时…", 0, 0);
+                    let path = runtime::install(&root, "python", &proxy)?;
+                    runtime::select_python(&root, &path.join("python.exe").to_string_lossy())?;
+                }
+            }
+
+            runtime::cancelled()?;
+            if has_manifest {
+                let base_ready = fonts::overview(&root, &serde_json::json!({}))
+                    .ok()
+                    .and_then(|v| v["ready"].as_bool())
+                    .unwrap_or(true);
+                if !base_ready {
+                    runtime::progress("步骤 2/2：正在准备基础字体…", 0, 0);
+                    let _ = fonts::install(&root, &["base".into()], &proxy)?;
+                }
+            }
+
+            let _ = runtime::prune_stale_caches(&root);
+            Ok(serde_json::json!({
+                "environment": environment_check_sync()?,
+            }))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn pick_python_path(kind: String) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || runtime::pick_python_location(&kind))
@@ -865,6 +926,23 @@ fn reveal_path(path: String) -> Result<(), String> {
         .arg(&dir)
         .spawn()
         .map_err(|e| format!("无法打开文件夹：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("路径不能为空".into());
+    }
+    let target = PathBuf::from(trimmed);
+    if !target.exists() {
+        return Err(format!("文件不存在：{}", target.display()));
+    }
+    Command::new("explorer.exe")
+        .arg(&target)
+        .spawn()
+        .map_err(|e| format!("无法打开文件：{e}"))?;
     Ok(())
 }
 
@@ -1178,6 +1256,19 @@ async fn proxy_delete(source: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn proxy_refresh(source: String) -> Result<Value, String> {
+    if source.trim().is_empty() {
+        return Err("请先选择订阅".into());
+    }
+    run_cli_task(vec![
+        "proxy-refresh".into(),
+        "--source".into(),
+        source.trim().to_string(),
+    ])
+    .await
+}
+
+#[tauri::command]
 async fn proxy_set_core(path: String) -> Result<Value, String> {
     if path.trim().is_empty() {
         return Err("内核路径不能为空".into());
@@ -1465,9 +1556,11 @@ pub fn run() {
             install_runtime,
             select_python,
             setup_local_python,
+            prepare_runtime,
             pick_python_path,
             pick_dialog,
             reveal_path,
+            open_path,
             create_identity,
             edit_identity,
             reorder_identities,
@@ -1485,6 +1578,7 @@ pub fn run() {
             proxy_import,
             proxy_rename,
             proxy_delete,
+            proxy_refresh,
             proxy_set_core,
             clash_configs,
             ext_list,

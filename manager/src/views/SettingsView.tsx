@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { DataOverview, EnvironmentCheck, UpdateInfo } from "../api";
 import { formatSize, formatStamp, type SettingsTab } from "../constants";
 import InfoTip from "../InfoTip";
@@ -30,15 +31,49 @@ export default function SettingsView(props: {
   guideText: string;
   copied: boolean;
   onEnvAction: (action: EnvCardAction) => void;
+  onPrepareAll: () => void;
   onSetupLocal: () => void;
   onBrowsePython: (kind: "dir" | "file", autoSetup: boolean) => void;
   onApplyPython: () => void;
   onOpenFonts: () => void;
   onRecheckEnv: () => void;
+  downloadProxy: string;
+  onSaveDownloadProxy: (proxy: string) => Promise<void>;
+  onTestDownloadProxy: (proxy: string) => Promise<{ ok: boolean; text: string }>;
   onResetProxy: () => void;
   onCopyGuide: () => void;
   onDownloadStandalone: () => void;
 }) {
+  const [proxyDraft, setProxyDraft] = useState(props.downloadProxy);
+  const [proxyTesting, setProxyTesting] = useState(false);
+  const [proxySaving, setProxySaving] = useState(false);
+  const [proxyHint, setProxyHint] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    setProxyDraft(props.downloadProxy);
+  }, [props.downloadProxy]);
+
+  async function testDraftProxy() {
+    if (!proxyDraft.trim() || proxyTesting) return;
+    setProxyTesting(true);
+    setProxyHint(null);
+    try {
+      setProxyHint(await props.onTestDownloadProxy(proxyDraft.trim()));
+    } finally {
+      setProxyTesting(false);
+    }
+  }
+
+  async function saveDraftProxy() {
+    if (proxySaving) return;
+    setProxySaving(true);
+    try {
+      await props.onSaveDownloadProxy(proxyDraft.trim());
+      setProxyHint(proxyDraft.trim() ? { ok: true, text: "已保存下载代理" } : null);
+    } finally {
+      setProxySaving(false);
+    }
+  }
   return (
     <>
       <div className="page-heading">
@@ -133,31 +168,64 @@ export default function SettingsView(props: {
             />
           )}
           <div className="settings-actions">
-            {props.environment?.python_detected ? (
-              <>
-                {!props.environment.dependencies_ready && (
-                  <button className="primary" disabled={props.runtimeBusy} onClick={props.onSetupLocal}>
-                    一键安装依赖（复用本机 Python）
-                  </button>
-                )}
-                <button className="secondary" disabled={props.runtimeBusy} onClick={() => props.onBrowsePython("dir", true)}>
-                  选择其他 Python 目录
-                </button>
-              </>
-            ) : (
-              <>
-                <button className="primary" disabled={props.runtimeBusy} onClick={() => props.onBrowsePython("dir", true)}>
-                  选择本地 Python 目录
-                </button>
-                <button className="secondary" disabled={props.runtimeBusy} onClick={() => props.onBrowsePython("file", true)}>
-                  选择 python.exe
-                </button>
-              </>
+            {!props.environment?.ready && (
+              <button className="primary" disabled={props.runtimeBusy} onClick={props.onPrepareAll}>
+                一键配置运行环境
+              </button>
             )}
+            <button className="secondary" disabled={props.runtimeBusy} onClick={() => props.onBrowsePython("dir", true)}>
+              {props.environment?.python_detected ? "选择其他 Python 目录" : "选择本地 Python 目录"}
+            </button>
             <button className="secondary" onClick={props.onOpenFonts}>管理字体库</button>
             <button className="secondary" disabled={props.runtimeBusy} onClick={props.onRecheckEnv}>重新检查</button>
-            <button className="secondary" disabled={props.runtimeBusy || props.updateBusy} onClick={props.onResetProxy}>重置下载代理</button>
           </div>
+
+          <div className="section-spacer" />
+          <SectionTitle tip="用于下载独立运行时、配套字体与软件更新。留空时自动尝试内置镜像和 Windows 系统代理。">
+            下载代理
+          </SectionTitle>
+          <div className="path-picker-row">
+            <input
+              value={proxyDraft}
+              onChange={(e) => { setProxyDraft(e.target.value); setProxyHint(null); }}
+              placeholder="留空则自动使用内置镜像 / 系统代理（例如 http://127.0.0.1:7890）"
+              disabled={props.runtimeBusy || props.updateBusy || proxyTesting || proxySaving}
+            />
+            <PendingButton
+              type="button"
+              className="secondary"
+              busy={proxyTesting}
+              disabled={!proxyDraft.trim() || props.runtimeBusy || props.updateBusy}
+              onClick={() => void testDraftProxy()}
+              idle="测试代理"
+              pending="检测中…"
+            />
+            <PendingButton
+              type="button"
+              className="primary"
+              busy={proxySaving}
+              disabled={props.runtimeBusy || props.updateBusy || proxyDraft.trim() === props.downloadProxy}
+              onClick={() => void saveDraftProxy()}
+              idle="保存"
+              pending="保存中…"
+            />
+            {props.downloadProxy && (
+              <button
+                type="button"
+                className="secondary"
+                disabled={props.runtimeBusy || props.updateBusy}
+                onClick={() => { setProxyDraft(""); setProxyHint(null); props.onResetProxy(); }}
+              >
+                清除
+              </button>
+            )}
+          </div>
+          {proxyHint && (
+            <div className={`proxy-check-result ${proxyHint.ok ? "ok" : "bad"}`} style={{ marginTop: 8 }}>
+              <span>{proxyHint.ok ? "✓" : "!"}</span>
+              <span>{proxyHint.text}</span>
+            </div>
+          )}
 
           <details className="compact-details" open={props.manualOpen} onToggle={(e) => props.onManualOpen(e.currentTarget.open)}>
             <summary>手动安装 Python / 指定本地目录</summary>

@@ -268,7 +268,7 @@ export default function EnvironmentsView(props: {
           <button
             type="button"
             role="menuitem"
-            disabled={menuTarget.running || menuTarget.status === "starting"}
+            title={menuTarget.running || menuTarget.status === "starting" ? "将提示先停止浏览器后再复制" : undefined}
             onClick={() => { setMenuOpen(null); props.onClone(menuTarget); }}
           >
             复制为新环境
@@ -276,7 +276,7 @@ export default function EnvironmentsView(props: {
           <button
             type="button"
             role="menuitem"
-            disabled={menuTarget.running || menuTarget.status === "starting"}
+            title={menuTarget.running || menuTarget.status === "starting" ? "将提示先停止浏览器后再导出" : undefined}
             onClick={() => { setMenuOpen(null); props.onExport(menuTarget); }}
           >
             导出身份 (.sfx)
@@ -287,7 +287,7 @@ export default function EnvironmentsView(props: {
           <button
             type="button"
             role="menuitem"
-            disabled={menuTarget.running || menuTarget.status === "starting"}
+            title={menuTarget.running || menuTarget.status === "starting" ? "将提示先停止浏览器后再导入" : undefined}
             onClick={() => { setMenuOpen(null); props.onImportCookies(menuTarget); }}
           >
             导入 Cookie (.json)
@@ -297,7 +297,7 @@ export default function EnvironmentsView(props: {
             type="button"
             role="menuitem"
             className="danger"
-            disabled={menuTarget.running || menuTarget.status === "starting"}
+            title={menuTarget.running || menuTarget.status === "starting" ? "将提示先停止浏览器后再删除" : undefined}
             onClick={() => { setMenuOpen(null); props.onDelete(menuTarget); }}
           >
             删除环境

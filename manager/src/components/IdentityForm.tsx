@@ -1,6 +1,7 @@
+import { useState } from "react";
 import type { ProxyNode, ProxySource } from "../api";
 import { COUNTRY_OPTIONS, OS_OPTIONS } from "../constants";
-import { FieldLabel, NodePicker, SectionTitle } from "./Ui";
+import { FieldLabel, NodePicker, PendingButton, SectionTitle } from "./Ui";
 
 export type NetChoice = "direct" | "sub" | "custom";
 
@@ -24,21 +25,43 @@ export function IdentityFormFields({
   locked = false,
   sources,
   nodes,
+  proxyCoreFound,
   onChange,
   onNetChoice,
   onSelectSource,
   onImportSubscription,
+  onOpenProxySettings,
+  onTestProxy,
 }: {
   data: IdentityFormData;
   netChoice: NetChoice;
   locked?: boolean;
   sources: ProxySource[];
   nodes: ProxyNode[];
+  proxyCoreFound?: boolean;
   onChange: (patch: Partial<IdentityFormData>) => void;
   onNetChoice: (choice: NetChoice) => void;
   onSelectSource: (source: string) => void;
   onImportSubscription?: () => void;
+  onOpenProxySettings?: () => void;
+  onTestProxy?: (proxy: string) => Promise<{ ok: boolean; text: string }>;
 }) {
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyResult, setProxyResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  async function runProxyTest() {
+    if (!onTestProxy || !data.proxy_server.trim() || testingProxy) return;
+    setTestingProxy(true);
+    setProxyResult(null);
+    try {
+      const normalized = data.proxy_server.includes("://")
+        ? data.proxy_server.trim()
+        : `http://${data.proxy_server.trim()}`;
+      setProxyResult(await onTestProxy(normalized));
+    } finally {
+      setTestingProxy(false);
+    }
+  }
   return (
     <>
       <div className="grid">
@@ -125,6 +148,16 @@ export function IdentityFormFields({
         </div>
         {netChoice === "sub" && (
           <div className="grid">
+            {proxyCoreFound === false && (
+              <div className="wide proxy-check-result bad" style={{ justifyContent: "space-between" }}>
+                <span>! 未检测到 mihomo 内核，使用订阅节点启动前需先配置内核。</span>
+                {onOpenProxySettings && (
+                  <button type="button" className="inline-link-btn" onClick={onOpenProxySettings}>
+                    前往配置内核
+                  </button>
+                )}
+              </div>
+            )}
             <label className="wide">
               <div className="sub-label-bar">
                 <FieldLabel tip="选择已导入的 Clash 代理订阅。">代理订阅</FieldLabel>
@@ -160,12 +193,31 @@ export function IdentityFormFields({
         {netChoice === "custom" && (
           <label className="edit-field">
             <FieldLabel tip="未写协议时默认按 HTTP 处理，也支持 socks5:// 等协议前缀。">代理服务器</FieldLabel>
-            <input
-              value={data.proxy_server}
-              disabled={locked}
-              placeholder="127.0.0.1:8080"
-              onChange={(e) => onChange({ proxy_server: e.target.value })}
-            />
+            <div className="path-picker-row">
+              <input
+                value={data.proxy_server}
+                disabled={locked}
+                placeholder="127.0.0.1:8080 或 socks5://127.0.0.1:1080"
+                onChange={(e) => { setProxyResult(null); onChange({ proxy_server: e.target.value }); }}
+              />
+              {onTestProxy && !locked && (
+                <PendingButton
+                  type="button"
+                  className="secondary"
+                  busy={testingProxy}
+                  disabled={!data.proxy_server.trim()}
+                  onClick={() => void runProxyTest()}
+                  idle="测试代理"
+                  pending="检测中…"
+                />
+              )}
+            </div>
+            {proxyResult && (
+              <div className={`proxy-check-result ${proxyResult.ok ? "ok" : "bad"}`}>
+                <span>{proxyResult.ok ? "✓" : "!"}</span>
+                <span>{proxyResult.text}</span>
+              </div>
+            )}
           </label>
         )}
       </section>

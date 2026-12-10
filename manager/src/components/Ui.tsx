@@ -48,7 +48,7 @@ export function PendingButton({ busy, idle, pending, disabled, ...props }: Omit<
   );
 }
 
-export type EnvCardAction = "local-python" | "pick-dir" | "manual" | "engine";
+export type EnvCardAction = "prepare" | "local-python" | "pick-dir" | "manual" | "engine";
 
 export function EnvChecks(props: {
   checks: EnvironmentCheck["checks"];
@@ -56,9 +56,14 @@ export function EnvChecks(props: {
   onAction?: (action: EnvCardAction) => void;
   busy?: boolean;
 }) {
+  const [showPassed, setShowPassed] = useState(false);
+  const failed = props.checks.filter((c) => !c.ok);
+  const passed = props.checks.filter((c) => c.ok);
+  const visible = failed.length > 0 && !showPassed ? failed : props.checks;
+
   return (
     <div className="env-checks">
-      {props.checks.map((check) => (
+      {visible.map((check) => (
         <div className={`env-card ${check.ok ? "ok" : "bad"}`} key={check.key}>
           <span className="env-mark">{check.ok ? "✓" : "!"}</span>
           <div className="env-copy">
@@ -66,17 +71,17 @@ export function EnvChecks(props: {
             <p>{check.detail}</p>
           </div>
           {!check.ok && props.onAction && check.key === "dependencies" && props.pythonDetected && (
-            <button className="primary env-action env-action-primary" disabled={props.busy} onClick={() => props.onAction?.("local-python")}>
-              一键安装依赖
+            <button className="primary env-action env-action-primary" disabled={props.busy} onClick={() => props.onAction?.("prepare")}>
+              一键配置运行环境
             </button>
           )}
           {!check.ok && props.onAction && check.key === "python" && (
             <div className="env-actions">
-              <button className="primary env-action env-action-primary" disabled={props.busy} onClick={() => props.onAction?.("pick-dir")}>
-                选择本地目录
+              <button className="primary env-action env-action-primary" disabled={props.busy} onClick={() => props.onAction?.("prepare")}>
+                一键安装运行环境
               </button>
-              <button className="secondary env-action" disabled={props.busy} onClick={() => props.onAction?.("manual")}>
-                手动安装
+              <button className="secondary env-action" disabled={props.busy} onClick={() => props.onAction?.("pick-dir")}>
+                选择本地目录
               </button>
             </div>
           )}
@@ -87,6 +92,16 @@ export function EnvChecks(props: {
           )}
         </div>
       ))}
+      {failed.length > 0 && passed.length > 0 && (
+        <button
+          type="button"
+          className="inline-link-btn"
+          onClick={() => setShowPassed((v) => !v)}
+          style={{ alignSelf: "flex-start", marginTop: 2 }}
+        >
+          {showPassed ? "收起正常项" : `查看已通过的 ${passed.length} 项检查`}
+        </button>
+      )}
     </div>
   );
 }

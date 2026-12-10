@@ -56,6 +56,7 @@ from .proxy import (
     list_sources,
     load_source,
     node_list,
+    refresh_source,
     release_mihomo,
     rename_source,
     save_settings,
@@ -1136,10 +1137,34 @@ def cmd_reorder(args):
 
 def cmd_font_requirements(args):
     """Resolve the engine's final font draw without starting a browser."""
+    from .launcher import required_font_families
+    profiles_dir = Path(args.profiles)
+    if args.id == "__all__":
+        fonts_set: Set[str] = set()
+        languages_set: Set[str] = set()
+        countries_set: Set[str] = set()
+        for ident in _load_identities(profiles_dir):
+            try:
+                fonts_set.update(required_font_families(ident))
+            except Exception:
+                pass
+            if ident.geo.country:
+                countries_set.add(ident.geo.country)
+            if ident.geo.locale:
+                languages_set.add(ident.geo.locale)
+            if ident.launcher.ui_locale:
+                languages_set.add(ident.launcher.ui_locale)
+            for lang in (ident.geo.languages or []):
+                if lang:
+                    languages_set.add(lang)
+        return _emit({
+            "fonts": sorted(fonts_set),
+            "countries": sorted(countries_set),
+            "languages": sorted(languages_set),
+        })
     if not args.id or not all(char.isascii() and (char.isalnum() or char in "-_") for char in args.id):
         raise ValueError("无效环境 ID")
-    identity = Identity.load(Path(args.profiles) / args.id / "identity.json")
-    from .launcher import required_font_families
+    identity = Identity.load(profiles_dir / args.id / "identity.json")
     return _emit({"fonts": required_font_families(identity),
                   "country": identity.geo.country,
                   "languages": identity.geo.languages,
@@ -1730,6 +1755,13 @@ def cmd_proxy_delete(args):
     return 0
 
 
+def cmd_proxy_refresh(args):
+    profiles_dir = Path(args.profiles)
+    root = proxy_data_root(profiles_dir)
+    result = refresh_source(root, args.source, commit_lock=_mutation_lock(profiles_dir))
+    return _emit(result)
+
+
 def cmd_proxy_set_core(args):
     root = proxy_data_root(Path(args.profiles))
     path = Path(args.path).expanduser()
@@ -1915,6 +1947,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--label", default="")
     p = sub.add_parser("proxy-delete")
     p.add_argument("--source", required=True)
+    p = sub.add_parser("proxy-refresh")
+    p.add_argument("--source", required=True)
     p = sub.add_parser("proxy-set-core")
     p.add_argument("--path", required=True)
     sub.add_parser("proxy-discover")
@@ -1955,6 +1989,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "proxy-sources": cmd_proxy_sources, "proxy-nodes": cmd_proxy_nodes,
         "proxy-import": cmd_proxy_import, "proxy-rename": cmd_proxy_rename,
         "proxy-delete": cmd_proxy_delete,
+        "proxy-refresh": cmd_proxy_refresh,
         "proxy-set-core": cmd_proxy_set_core,
         "proxy-discover": cmd_proxy_discover,
         "ext-list": cmd_ext_list,

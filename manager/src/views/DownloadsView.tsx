@@ -5,10 +5,11 @@ interface DownloadsViewProps {
   items: DownloadRecord[];
   onRefresh: () => void;
   onClear: () => void;
+  onOpen: (path: string) => void;
   onReveal: (path: string) => void;
 }
 
-export default function DownloadsView({ items, onRefresh, onClear, onReveal }: DownloadsViewProps) {
+export default function DownloadsView({ items, onRefresh, onClear, onOpen, onReveal }: DownloadsViewProps) {
   return (
     <>
       <div className="page-heading">
@@ -67,13 +68,20 @@ export default function DownloadsView({ items, onRefresh, onClear, onReveal }: D
                     </td>
                     <td>{item.at}</td>
                     <td>
-                      <button
-                        className="secondary"
-                        disabled={!item.path && !item.directory}
-                        onClick={() => onReveal(item.exists && item.path ? item.path : item.directory)}
-                      >
-                        {item.exists ? "定位文件" : "打开目录"}
-                      </button>
+                      <div className="row-actions">
+                        {item.exists && item.path && (
+                          <button className="secondary" onClick={() => onOpen(item.path)}>
+                            打开文件
+                          </button>
+                        )}
+                        <button
+                          className="secondary"
+                          disabled={!item.path && !item.directory}
+                          onClick={() => onReveal(item.exists && item.path ? item.path : item.directory)}
+                        >
+                          {item.exists ? "定位文件" : "打开目录"}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}

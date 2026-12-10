@@ -33,6 +33,15 @@ pub fn required(manifest: &Manifest, request: &Value) -> BTreeSet<String> {
             }
         }
     }
+    if let Some(countries) = request["countries"].as_array() {
+        for country in countries.iter().filter_map(Value::as_str) {
+            if let Some(languages) = manifest.font_index["countries"][country.to_uppercase()].as_array() {
+                for language in languages.iter().filter_map(Value::as_str) {
+                    add_locale(manifest, language, &mut selected);
+                }
+            }
+        }
+    }
     for key in ["locale", "ui_locale"] {
         if let Some(locale) = request[key].as_str() { add_locale(manifest, locale, &mut selected); }
     }
