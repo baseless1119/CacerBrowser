@@ -202,7 +202,17 @@ def locale_list(identity) -> list[str]:
     region. Camoufox generates a random region when none is given -- an
     unwanted per-launch randomness source -- so we always lead with a
     region-qualified entry (same set, deterministic order)."""
-    langs = list(identity.geo.languages or [identity.geo.locale])
+    raw = list(identity.geo.languages or [identity.geo.locale])
+    country = (getattr(identity.geo, "country", "") or "").strip().upper()
+    langs: list[str] = []
+    for item in raw:
+        parts = [p for p in (item or "").strip().replace("_", "-").split("-") if p]
+        if len(parts) == 2 and len(parts[1]) == 4 and parts[1].isalpha():
+            norm = f"{parts[0]}-{parts[1]}-{country}" if len(country) == 2 and country.isalpha() else parts[0]
+        else:
+            norm = "-".join(parts)
+        if norm and norm not in langs:
+            langs.append(norm)
     if langs and "-" not in langs[0]:
         regional = next((l for l in langs if "-" in l), None)
         if regional:

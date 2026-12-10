@@ -49,7 +49,7 @@ COUNTRY_DEFAULTS = {
     "BR": ("pt-BR", "America/Sao_Paulo", ["pt-BR", "pt", "en-US"]),
     "CN": ("zh-CN", "Asia/Shanghai", ["zh-CN", "zh", "en-US"]),
     "TW": ("zh-TW", "Asia/Taipei", ["zh-TW", "zh", "en-US"]),
-    "HK": ("zh-HK", "Asia/Hong_Kong", ["zh-HK", "zh-Hant", "en-US"]),
+    "HK": ("zh-HK", "Asia/Hong_Kong", ["zh-HK", "zh", "en-US"]),
 }
 
 
