@@ -9,6 +9,7 @@ type FilterMode = "all" | "running" | "proxy";
 
 export default function EnvironmentsView(props: {
   identities: Identity[];
+  loading?: boolean;
   busy: Set<string>;
   onCreate: () => void;
   onImport: () => void;
@@ -20,6 +21,7 @@ export default function EnvironmentsView(props: {
   onExport: (it: Identity) => void;
   onExportCookies: (it: Identity) => void;
   onImportCookies: (it: Identity) => void;
+  onOpenDir: (it: Identity) => void;
   onDelete: (it: Identity) => void;
   onReorder: (ids: string[]) => void;
   onShowNoteTip: (event: ReactMouseEvent<HTMLSpanElement>, note: string) => void;
@@ -105,8 +107,8 @@ export default function EnvironmentsView(props: {
       return;
     }
     const rect = event.currentTarget.getBoundingClientRect();
-    const menuWidth = 156;
-    const menuHeight = 198;
+    const menuWidth = 160;
+    const menuHeight = 236;
     const x = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12));
     const y = rect.bottom + menuHeight > window.innerHeight ? rect.top - menuHeight - 6 : rect.bottom + 6;
     setMenuOpen({ id, x, y });
@@ -173,7 +175,21 @@ export default function EnvironmentsView(props: {
           </div>
         </div>
 
-        {visible.length === 0 ? (
+        {props.loading && props.identities.length === 0 ? (
+          <div className="skeleton-wrap" aria-busy="true" aria-label="正在加载环境列表">
+            {[0, 1, 2].map((idx) => (
+              <div className="skeleton-row" key={idx}>
+                <span className="skeleton-avatar" />
+                <div className="skeleton-lines">
+                  <span className="skeleton-bar w-40" />
+                  <span className="skeleton-bar w-24" />
+                </div>
+                <span className="skeleton-bar w-16" />
+                <span className="skeleton-bar w-20" />
+              </div>
+            ))}
+          </div>
+        ) : visible.length === 0 ? (
           <div className="empty">
             <img className="empty-mark" src={APP_ICON} alt="" />
             <h3>{props.identities.length ? "没有匹配的环境" : "开始创建第一个环境"}</h3>
@@ -291,6 +307,13 @@ export default function EnvironmentsView(props: {
             onClick={() => { setMenuOpen(null); props.onImportCookies(menuTarget); }}
           >
             导入 Cookie (.json)
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => { setMenuOpen(null); props.onOpenDir(menuTarget); }}
+          >
+            打开环境目录
           </button>
           <div className="row-menu-sep" />
           <button

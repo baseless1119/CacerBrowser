@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 
 import { getVersion } from "@tauri-apps/api/app";
 import {
   ClashConfig, CreateRequest, DataOverview, DownloadRecord, EditRequest, ExtensionItem, ExtensionSearchResult, HistoryItem, Identity, ProxyNode, ProxySource,
-  cancelRuntime, clearDownloads, installRuntime, listDownloads, openPath, prepareRuntime, runtimeStatus, setupLocalPython, pickPythonPath, pickDialog, revealPath, type RuntimeStatus,
+  cancelRuntime, clearDownloads, installRuntime, listDownloads, listIdentitiesCached, openPath, openProfileDir, prepareRuntime, runtimeStatus, setupLocalPython, pickPythonPath, pickDialog, revealPath, type RuntimeStatus,
   checkUpdate, downloadUpdate, updateStatus, cancelUpdate, installUpdate, type UpdateInfo, type UpdateStatus,
   saveDownloadSettings, downloadSettings, testDownloadProxy, importRuntimeArchive, openRuntimeDownloadsDir, fontOverview, type FontOverview,
   clashConfigs, cloneIdentity, createIdentity, dataOverview, deleteIdentity, editIdentity, environmentCheck,
@@ -56,6 +56,7 @@ function formDataFromEdit(form: EditRequest): IdentityFormData {
 export default function App() {
   const dialogs = useDialogs();
   const [identities, setIdentities] = useState<Identity[]>([]);
+  const [identitiesLoaded, setIdentitiesLoaded] = useState(false);
   const [environment, setEnvironment] = useState<EnvironmentCheck | null>(null);
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const busyRef = useRef(new Set<string>());
@@ -132,8 +133,21 @@ export default function App() {
   const hasActive = identities.some((it) => it.running || it.status === "starting");
 
   useEffect(() => {
+    // Instant (<2ms) native-Rust snapshot so the home screen renders all
+    // environments immediately without flashing an empty state while Python boots.
+    listIdentitiesCached()
+      .then((cached) => {
+        setIdentities((prev) => (prev.length > 0 ? prev : cached));
+        setIdentitiesLoaded(true);
+      })
+      .catch(() => {});
+    void loadDownloads();
     checkEnvironment();
-    checkUpdate().then((info) => { if (info.available) setUpdate(info); }).catch(() => {});
+    setCheckingUpdate(true);
+    checkUpdate()
+      .then((info) => { setUpdate(info); })
+      .catch(() => {})
+      .finally(() => setCheckingUpdate(false));
     getVersion().then(setAppVersion).catch(() => {});
     downloadSettings().then((s) => setSavedDownloadProxy(s.proxy || "")).catch(() => {});
   }, []);
@@ -214,7 +228,10 @@ export default function App() {
     refreshRequest.current = (async () => {
       while (refreshQueued.current) {
         refreshQueued.current = false;
-        try { setIdentities(await listIdentities()); }
+        try {
+          setIdentities(await listIdentities());
+          setIdentitiesLoaded(true);
+        }
         catch (e) { dialogs.showThrottledError(e); }
       }
     })().finally(() => { refreshRequest.current = null; });
@@ -228,7 +245,11 @@ export default function App() {
       environmentRef.current = result;
       setEnvironment(result);
       if (!result.python_detected) setManualOpen(true);
-      if (result.ready) { await refresh(true); await loadExtensions(); await loadDownloads(); }
+      if (result.ready) {
+        await Promise.all([refresh(true), loadExtensions(), loadDownloads()]);
+      } else {
+        setIdentitiesLoaded(true);
+      }
       return result;
     } catch (e) {
       setEnvironment(null);
@@ -360,7 +381,10 @@ export default function App() {
       retryWithProxy: (proxy: string) => void;
     },
   ): Promise<boolean> {
-    if (runtimeBusyRef.current) return false;
+    if (runtimeBusyRef.current) {
+      dialogs.showToast("当前有运行资源正在准备，请稍候完成后再试", "info");
+      return false;
+    }
     runtimeBusyRef.current = true;
     setRuntimeBusy(true);
     setDownloadState({ busy: true, message: initialMessage, downloaded: 0, total: 0 });
@@ -1152,6 +1176,16 @@ export default function App() {
   const runningList = identities.filter((it) => it.running || it.status === "starting");
   const proxyEnvs = identities.filter((it) => it.network_mode === "proxy");
 
+  function refreshCurrentView() {
+    void refresh(true);
+    if (view === "proxy") void loadProxy();
+    else if (view === "extensions") void loadExtensions();
+    else if (view === "downloads") void loadDownloads();
+    else if (view === "history") void loadHistory();
+    else if (view === "fonts") void loadFontPlan();
+    else if (view === "settings" || view === "overview") void loadData();
+  }
+
   return (
     <main className="app-shell">
       <aside className="sidebar">
@@ -1190,12 +1224,23 @@ export default function App() {
         <header className="topbar">
           <div className="breadcrumb"><span>工作台</span><b>/</b><strong>{VIEW_LABEL[view]}</strong></div>
           <div className="top-actions">
-            {update?.available && (
-              <button className="icon-button update-button" title={`发现新版本 ${update.latest}`} onClick={() => setShowUpdate(true)}>
-                ⤓<i className="update-dot" />
-              </button>
-            )}
-            <button className="icon-button" title="刷新" onClick={() => refresh(true)}>↻</button>
+            <button
+              type="button"
+              className={`icon-button update-button ${checkingUpdate ? "checking" : update?.available ? "available" : "idle"}`}
+              title={
+                checkingUpdate
+                  ? "正在后台检测更新…"
+                  : update?.available
+                    ? `发现新版本 v${update.latest}，点击立即更新`
+                    : `检查更新（当前 v${appVersion}）`
+              }
+              disabled={checkingUpdate}
+              onClick={() => (update?.available ? setShowUpdate(true) : void manualCheckUpdate())}
+            >
+              <span className="update-glyph">{checkingUpdate ? "◌" : "⤓"}</span>
+              {update?.available && <i className="update-dot" />}
+            </button>
+            <button className="icon-button" title="刷新当前页面" onClick={refreshCurrentView}>↻</button>
           </div>
         </header>
 
@@ -1226,6 +1271,7 @@ export default function App() {
           {view === "environments" && (!environment || environment.ready) && (
             <EnvironmentsView
               identities={identities}
+              loading={!identitiesLoaded}
               busy={busy}
               onCreate={openCreate}
               onImport={importIdentityFile}
@@ -1237,6 +1283,7 @@ export default function App() {
               onExport={exportTarget}
               onExportCookies={exportCookiesTarget}
               onImportCookies={importCookiesTarget}
+              onOpenDir={(it) => openProfileDir(it.id).catch((e) => dialogs.showError(e))}
               onDelete={remove}
               onReorder={handleReorder}
               onShowNoteTip={showNoteTip}

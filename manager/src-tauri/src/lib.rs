@@ -601,6 +601,92 @@ async fn list_identities() -> Result<Value, String> {
     run_cli_task(vec!["list".into()]).await
 }
 
+/// Instant native-Rust read of `profiles/*/identity.json` (< 2 ms) so the
+/// home screen renders all environments immediately without waiting for Python
+/// startup or process-table probes. Live running status is reconciled right
+/// after by `list_identities`.
+fn list_identities_cached_from_dir(profiles_dir: &std::path::Path) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(profiles_dir) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(i64, String, String, Value)> = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let file = dir.join("identity.json");
+        let Ok(raw) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let id = doc["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+        let sort_order = doc["sort_order"].as_i64().unwrap_or(0);
+        let created_at = doc["created_at"].as_str().unwrap_or("").to_string();
+        let os = doc["engine"]["os"]
+            .as_str()
+            .or_else(|| doc["os"].as_str())
+            .unwrap_or("windows");
+        let network = &doc["network"];
+        let network_mode = network["mode"].as_str().unwrap_or("direct");
+        let summary = serde_json::json!({
+            "id": id,
+            "status": "stopped",
+            "name": doc["name"].as_str().unwrap_or(""),
+            "note": doc["note"].as_str().unwrap_or(""),
+            "os": os,
+            "country": doc["geo"]["country"].as_str().unwrap_or(""),
+            "locale": doc["geo"]["locale"].as_str().unwrap_or(""),
+            "timezone": doc["geo"]["timezone"].as_str().unwrap_or(""),
+            "languages": doc["geo"]["languages"].as_array().cloned().unwrap_or_default(),
+            "created_at": created_at,
+            "network_mode": network_mode,
+            "proxy_server": network.get("proxy_server").cloned().unwrap_or(Value::Null),
+            "proxy_source": network.get("proxy_source").cloned().unwrap_or(Value::Null),
+            "proxy_node": network.get("proxy_node").cloned().unwrap_or(Value::Null),
+            "ui_locale": doc["launcher"].get("ui_locale").cloned().unwrap_or(Value::Null),
+            "memory_cache": doc["launcher"]["memory_cache"].as_bool().unwrap_or(true),
+            "disabled_extensions": doc["disabled_extensions"].as_array().cloned().unwrap_or_default(),
+            "running": false,
+            "pid": Value::Null,
+        });
+        rows.push((sort_order, created_at, id, summary));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    rows.into_iter().map(|(_, _, _, v)| v).collect()
+}
+
+#[tauri::command]
+fn list_identities_cached() -> Result<Value, String> {
+    let profiles_dir = storage_root(&project_root()).join("profiles");
+    Ok(Value::Array(list_identities_cached_from_dir(&profiles_dir)))
+}
+
+#[tauri::command]
+fn open_profile_dir(id: String) -> Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("无效环境 ID".into());
+    }
+    let dir = storage_root(&project_root()).join("profiles").join(trimmed);
+    if !dir.is_dir() {
+        return Err("找不到该环境的数据目录".into());
+    }
+    Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("无法打开环境目录：{e}"))?;
+    Ok(())
+}
+
 /// Return actionable diagnostics for the first-run screen and support logs.
 /// This deliberately does not launch anything; it only checks the local
 /// runtime required by the current development distribution.
@@ -1491,14 +1577,42 @@ async fn launch_history(limit: usize) -> Result<Value, String> {
     run_cli_task(vec!["history".into(), "--limit".into(), limit]).await
 }
 
-#[tauri::command]
-async fn list_downloads() -> Result<Value, String> {
-    run_cli_task(vec!["downloads-list".into()]).await
+fn list_downloads_from_root(data_root: &std::path::Path) -> Vec<Value> {
+    let path = data_root.join("downloads.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let mut map = item.as_object()?.clone();
+            let exists = map
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+                .is_some_and(|p| std::path::Path::new(p).is_file());
+            map.insert("exists".into(), Value::Bool(exists));
+            Some(Value::Object(map))
+        })
+        .collect()
 }
 
 #[tauri::command]
-async fn clear_downloads() -> Result<Value, String> {
-    run_cli_task(vec!["downloads-clear".into()]).await
+fn list_downloads() -> Result<Value, String> {
+    let data_root = storage_root(&project_root());
+    Ok(Value::Array(list_downloads_from_root(&data_root)))
+}
+
+#[tauri::command]
+fn clear_downloads() -> Result<Value, String> {
+    let data_root = storage_root(&project_root());
+    std::fs::create_dir_all(&data_root).map_err(|e| format!("无法访问数据目录：{e}"))?;
+    std::fs::write(data_root.join("downloads.json"), "[]")
+        .map_err(|e| format!("无法清空下载记录：{e}"))?;
+    Ok(serde_json::json!({ "ok": true }))
 }
 
 // ------------------------------------------------------------ self update
@@ -1544,6 +1658,8 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             list_identities,
+            list_identities_cached,
+            open_profile_dir,
             environment_check,
             runtime_status,
             font_overview,
@@ -1664,5 +1780,51 @@ HKEY_CURRENT_USER\\SOFTWARE\\Python\\PythonCore\\3.13\\InstallPath
             extract_cli_error("", "ValueError: could not draw a coherent identity"),
             "暂时没有生成符合条件的指纹，请稍后重试"
         );
+    }
+
+    #[test]
+    fn list_identities_cached_reads_and_sorts_profiles() {
+        let base = std::env::temp_dir().join(format!("cacer-id-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let p1 = base.join("id_b");
+        let p2 = base.join("id_a");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(
+            p1.join("identity.json"),
+            r#"{"id":"id_b","name":"Second","sort_order":2,"created_at":"2026-12-01","engine":{"os":"macos"},"geo":{"country":"JP","locale":"ja-JP","timezone":"Asia/Tokyo","languages":["ja-JP"]},"launcher":{"ui_locale":"zh-CN","memory_cache":true},"network":{"mode":"proxy","proxy_node":"JP-1"}}"#,
+        ).unwrap();
+        std::fs::write(
+            p2.join("identity.json"),
+            r#"{"id":"id_a","name":"First","sort_order":1,"created_at":"2026-12-02","engine":{"os":"windows"},"geo":{"country":"US","locale":"en-US","timezone":"America/New_York","languages":["en-US"]},"launcher":{"ui_locale":"","memory_cache":false},"network":{"mode":"direct"}}"#,
+        ).unwrap();
+        let list = list_identities_cached_from_dir(&base);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["id"], "id_a");
+        assert_eq!(list[0]["os"], "windows");
+        assert_eq!(list[0]["memory_cache"], false);
+        assert_eq!(list[1]["id"], "id_b");
+        assert_eq!(list[1]["network_mode"], "proxy");
+        assert_eq!(list[1]["proxy_node"], "JP-1");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_downloads_reads_and_marks_file_existence() {
+        let base = std::env::temp_dir().join(format!("cacer-dl-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let real_file = base.join("sample.txt");
+        std::fs::write(&real_file, "ok").unwrap();
+        let payload = serde_json::json!([
+            {"id": "1", "filename": "sample.txt", "path": real_file.to_string_lossy()},
+            {"id": "2", "filename": "gone.txt", "path": base.join("gone.txt").to_string_lossy()}
+        ]);
+        std::fs::write(base.join("downloads.json"), payload.to_string()).unwrap();
+        let list = list_downloads_from_root(&base);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["exists"], true);
+        assert_eq!(list[1]["exists"], false);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

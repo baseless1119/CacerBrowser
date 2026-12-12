@@ -447,10 +447,50 @@ input:focus, select:focus, textarea:focus { border-color: #737ae0; box-shadow: 0
 .about-line a:hover { text-decoration: underline; }
 
 /* ---- Update indicator (fixed white halo on light topbar) --------------- */
-.update-button { position: relative; color: #5d63d8; font-size: 17px; }
+.update-button { position: relative; font-size: 16px; transition: background .16s ease, color .16s ease, border-color .16s ease; }
+.update-button.idle { color: #64748b; }
+.update-button.idle:hover { color: #5d63d8; }
+.update-button.checking { color: #5d63d8; }
+.update-button.checking .update-glyph { display: inline-block; animation: cacer-spin 1.1s linear infinite; }
+.update-button.available {
+  color: #4f46e5; background: #eef2ff; border-color: #c7d2fe;
+}
+.update-button.available:hover { background: #e0e7ff; }
 .update-dot {
-  position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 50%;
+  position: absolute; top: 4px; right: 4px; width: 7px; height: 7px; border-radius: 50%;
   background: #e5484d; box-shadow: 0 0 0 2px #ffffff;
+  animation: cacer-pulse 1.8s ease-in-out infinite;
+}
+@keyframes cacer-spin { to { transform: rotate(360deg); } }
+@keyframes cacer-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.28); opacity: .78; }
+}
+
+/* ---- Loading skeleton for instant-first-paint lists -------------------- */
+.skeleton-wrap { padding: 14px 18px; display: flex; flex-direction: column; gap: 12px; }
+.skeleton-row {
+  display: flex; align-items: center; gap: 14px; padding: 12px 10px;
+  border-radius: 10px; border: 1px solid #f0f2f7; background: #fafbfe;
+}
+.skeleton-avatar {
+  width: 34px; height: 34px; border-radius: 999px; flex: 0 0 auto;
+  background: linear-gradient(90deg, #eceff5 25%, #f5f7fb 50%, #eceff5 75%);
+  background-size: 200% 100%; animation: cacer-shimmer 1.2s ease-in-out infinite;
+}
+.skeleton-lines { flex: 1; display: flex; flex-direction: column; gap: 7px; }
+.skeleton-bar {
+  display: block; height: 11px; border-radius: 6px;
+  background: linear-gradient(90deg, #eceff5 25%, #f5f7fb 50%, #eceff5 75%);
+  background-size: 200% 100%; animation: cacer-shimmer 1.2s ease-in-out infinite;
+}
+.skeleton-bar.w-40 { width: 40%; }
+.skeleton-bar.w-24 { width: 24%; height: 9px; }
+.skeleton-bar.w-20 { width: 84px; }
+.skeleton-bar.w-16 { width: 64px; }
+@keyframes cacer-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 .update-versions { display: flex; flex-wrap: wrap; gap: 18px; margin: 2px 0 14px; color: #818a99; font-size: 12px; }
 .update-versions strong { margin-left: 4px; color: #303744; font-size: 13px; }

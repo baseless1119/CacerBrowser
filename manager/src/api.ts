@@ -151,6 +151,12 @@ export async function revealPath(path: string): Promise<void> {
 export async function openPath(path: string): Promise<void> {
   return invoke("open_path", { path });
 }
+export async function listIdentitiesCached(): Promise<Identity[]> {
+  return invoke<Identity[]>("list_identities_cached");
+}
+export async function openProfileDir(id: string): Promise<void> {
+  return invoke("open_profile_dir", { id });
+}
 
 export interface DownloadRecord {
   id: string;
