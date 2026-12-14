@@ -512,9 +512,17 @@ export default function App() {
       await downloadUpdate();
       window.clearInterval(timer);
       if (!(await ensureAllStopped("安装更新"))) return;
-      setUpdateState({ busy: true, message: "下载完成，正在启动安装程序…", downloaded: update.size, total: update.size });
+      setUpdateState({
+        busy: true,
+        message: update.kind === "patch" ? "下载完成，正在原地热更新并重启…" : "下载完成，正在启动安装程序…",
+        downloaded: update.size,
+        total: update.size,
+      });
       await installUpdate();
-      dialogs.showToast("安装程序已启动，Cacer 即将退出完成更新", "info");
+      dialogs.showToast(
+        update.kind === "patch" ? "正在原地热更新，Cacer 将自动重启打开新版本" : "安装程序已启动，Cacer 即将退出完成更新",
+        "info",
+      );
     } catch (e) {
       const message = cleanError(e);
       if (!message.includes("已取消")) {
@@ -1657,14 +1665,14 @@ export default function App() {
       {showUpdate && update && (
         <Modal title="发现新版本" onClose={() => { if (!updateState?.busy) setShowUpdate(false); }}>
           <section className="edit-section">
-            <div className="update-versions"><span>当前版本 <strong>{update.current}</strong></span><span>最新版本 <strong>{update.latest}</strong></span><span>安装包 {formatSize(update.size)}</span></div>
+            <div className="update-versions"><span>当前版本 <strong>{update.current}</strong></span><span>最新版本 <strong>{update.latest}</strong></span><span>{update.kind === "patch" ? "增量热更新" : "完整安装包"} {formatSize(update.size)}</span></div>
             {update.notes && <pre className="update-notes">{update.notes}</pre>}
             {updateState && <div className="form-progress" role="status">{updateState.message}{updateState.total > 0 && <> · {formatSize(updateState.downloaded)} / {formatSize(updateState.total)}<progress max={updateState.total} value={updateState.downloaded} /></>}</div>}
           </section>
           <div className="modal-footer">
             {updateState?.busy
               ? <button className="secondary" onClick={() => cancelUpdate().catch((e) => dialogs.showError(e))}>取消下载</button>
-              : <><button className="secondary" onClick={() => setShowUpdate(false)}>稍后</button><button className="primary" onClick={() => startUpdate()}>下载并安装</button></>}
+              : <><button className="secondary" onClick={() => setShowUpdate(false)}>稍后</button><button className="primary" onClick={() => startUpdate()}>{update.kind === "patch" ? "一键热更新" : "下载并安装"}</button></>}
           </div>
         </Modal>
       )}

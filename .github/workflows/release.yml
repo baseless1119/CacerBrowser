@@ -163,9 +163,13 @@ jobs:
           python tools/smoke_release.py --resources manager/src-tauri/resources --assets build/runtime-assets
           if ($LASTEXITCODE -ne 0) { throw 'Current app and fixed runtime smoke check failed' }
 
-      - name: Build Windows x64 installer
+      - name: Build Windows x64 installer and hot-updater
         working-directory: manager
-        run: npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+        run: |
+          npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri installer build failed' }
+          cargo build --manifest-path src-tauri/Cargo.toml --release --target x86_64-pc-windows-msvc --bin cacer-updater --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Updater binary build failed' }
 
       - name: Collect release files and SHA256 checksums
         env:
@@ -176,6 +180,33 @@ jobs:
           if ($installers.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
           $name = "Cacer_$($env:RELEASE_VERSION)_windows_x64-setup.exe"
           Copy-Item -LiteralPath $installers[0].FullName -Destination (Join-Path release-assets $name)
+
+          # Package lightweight incremental hot-update patch (~3-4 MB, excludes unchanged Camoufox engine).
+          python -c "
+          import json, os, zipfile
+          from pathlib import Path
+          ver = os.environ['RELEASE_VERSION']
+          res = Path('manager/src-tauri/resources')
+          rel = Path('manager/src-tauri/target/x86_64-pc-windows-msvc/release')
+          manifest = json.loads((res / 'runtime/manifest.json').read_text(encoding='utf-8'))
+          eid = manifest['engine_id']
+          patch_name = f'Cacer_{ver}_windows_x64-e{eid[:12]}-patch.zip'
+          patch_path = Path('release-assets') / patch_name
+          with zipfile.ZipFile(patch_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zf.writestr('patch-meta.json', json.dumps({'version': ver, 'engine_id': eid}, indent=2))
+              zf.write(rel / 'cacer-manager.exe', 'cacer-manager.exe')
+              zf.write(rel / 'cacer-updater.exe', 'cacer-updater.exe')
+              for p in sorted((res / 'core').rglob('*')):
+                  if p.is_file() and '__pycache__' not in p.parts:
+                      zf.write(p, f'resources/core/{p.relative_to(res / \"core\").as_posix()}')
+              for fname in ('manifest.json', 'requirements.txt'):
+                  f = res / 'runtime' / fname
+                  if f.is_file():
+                      zf.write(f, f'resources/runtime/{fname}')
+          print('Created incremental patch:', patch_path, patch_path.stat().st_size)
+          "
+          if ($LASTEXITCODE -ne 0) { throw 'Incremental patch packaging failed' }
+
           Get-ChildItem release-assets -File | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"

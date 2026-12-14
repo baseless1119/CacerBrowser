@@ -405,6 +405,7 @@ export interface UpdateInfo {
   size: number;
   sha256: string;
   available: boolean;
+  kind?: "patch" | "installer" | string;
 }
 
 export interface UpdateStatus {

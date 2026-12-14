@@ -23,6 +23,7 @@ pub struct UpdateInfo {
     pub size: u64,
     pub sha256: String,
     pub available: bool,
+    pub kind: String,
 }
 
 pub type Status = TaskStatus;
@@ -76,22 +77,58 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 fn validate_asset_url(url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "更新地址无效".to_string())?;
     let prefix = format!("/{REPO}/releases/download/");
+    let lower_path = parsed.path().to_ascii_lowercase();
     if parsed.scheme() != "https" || parsed.host_str() != Some("github.com")
         || !parsed.path().starts_with(&prefix)
-        || !parsed.path().to_ascii_lowercase().ends_with("-setup.exe") {
+        || !(lower_path.ends_with("-setup.exe") || lower_path.ends_with("-patch.zip")) {
         return Err("更新地址不属于项目 Release".into());
     }
     Ok(())
 }
 
-fn parse_release(release: &serde_json::Value, current: &str) -> Result<UpdateInfo, String> {
+fn can_hot_patch_install(root: &Path) -> bool {
+    if !root.join("cacer-manager.exe").is_file() {
+        return false;
+    }
+    let probe = root.join(format!(".cacer-write-check-{}", std::process::id()));
+    let ok = fs::write(&probe, b"ok").is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+fn parse_release_for(
+    release: &serde_json::Value,
+    current: &str,
+    local_engine_id: Option<&str>,
+    can_hot_patch: bool,
+) -> Result<UpdateInfo, String> {
     let tag = release["tag_name"].as_str().ok_or("版本信息缺少 tag")?;
     let latest = tag.trim().trim_start_matches(['v', 'V']).to_string();
     let version = parse_version(&latest).ok_or("版本号格式无效")?;
     let assets = release["assets"].as_array().ok_or("版本信息缺少安装包")?;
-    let asset = assets.iter()
-        .find(|asset| asset["name"].as_str().unwrap_or("").to_ascii_lowercase().ends_with("-setup.exe"))
-        .ok_or("该版本没有 Windows 安装包")?;
+
+    let patch_asset = if can_hot_patch {
+        local_engine_id
+            .filter(|eid| eid.len() >= 12)
+            .and_then(|eid| {
+                let suffix = format!("-e{}-patch.zip", &eid[..12].to_ascii_lowercase());
+                assets.iter().find(|asset| {
+                    asset["name"].as_str().unwrap_or("").to_ascii_lowercase().ends_with(&suffix)
+                })
+            })
+    } else {
+        None
+    };
+
+    let (asset, kind) = if let Some(patch) = patch_asset {
+        (patch, "patch")
+    } else {
+        let installer = assets.iter()
+            .find(|asset| asset["name"].as_str().unwrap_or("").to_ascii_lowercase().ends_with("-setup.exe"))
+            .ok_or("该版本没有 Windows 安装包")?;
+        (installer, "installer")
+    };
+
     let url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
     validate_asset_url(&url)?;
     let name = asset["name"].as_str().unwrap_or("cacer-setup.exe").to_string();
@@ -105,7 +142,13 @@ fn parse_release(release: &serde_json::Value, current: &str) -> Result<UpdateInf
         size: asset["size"].as_u64().filter(|size| *size > 0).ok_or("安装包大小无效")?,
         sha256: release_digest(asset)?,
         url,
+        kind: kind.into(),
     })
+}
+
+#[cfg(test)]
+fn parse_release(release: &serde_json::Value, current: &str) -> Result<UpdateInfo, String> {
+    parse_release_for(release, current, None, false)
 }
 
 /// Only GitHub's HTTPS API may supply the expected digest. Download mirrors
@@ -119,6 +162,8 @@ pub fn check(root: &Path) -> Result<UpdateInfo, String> {
     if let Some(proxy) = task::system_proxy_url() { attempts.push((proxy, false)); }
     attempts.push((String::new(), false));
     attempts.push((String::new(), true));
+    let local_engine_id = super::runtime::manifest(root).ok().map(|m| m.engine_id);
+    let allow_hot_patch = can_hot_patch_install(root);
     let mut last_error = String::new();
     for (attempt_proxy, direct) in attempts {
         let Ok(client) = client(&attempt_proxy, direct, 20) else { continue };
@@ -138,7 +183,7 @@ pub fn check(root: &Path) -> Result<UpdateInfo, String> {
         match body.map_err(|e| format!("请求失败：{e}"))
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text)
                 .map_err(|e| format!("解析失败：{e}")))
-            .and_then(|json| parse_release(&json, current)) {
+            .and_then(|json| parse_release_for(&json, current, local_engine_id.as_deref(), allow_hot_patch)) {
             Ok(info) => {
                 *RELEASE.lock().unwrap() = Some(info.clone());
                 return Ok(info);
@@ -151,28 +196,32 @@ pub fn check(root: &Path) -> Result<UpdateInfo, String> {
 
 fn safe_name(name: &str) -> Result<String, String> {
     let lower = name.to_ascii_lowercase();
-    if name.is_empty() || name.len() > 120 || !lower.ends_with("-setup.exe")
+    if name.is_empty() || name.len() > 140
+        || !(lower.ends_with("-setup.exe") || lower.ends_with("-patch.zip"))
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
-        return Err("安装包名称无效".into());
+        return Err("更新包名称无效".into());
     }
     Ok(name.to_string())
 }
 
-fn is_installer(path: &Path, size: u64) -> bool {
-    let Ok(metadata) = fs::metadata(path) else { return false };
-    if !metadata.is_file() || (size > 0 && metadata.len() != size) { return false; }
-    let mut magic = [0u8; 2];
-    File::open(path).and_then(|mut file| file.read_exact(&mut magic)).map(|_| magic == *b"MZ").unwrap_or(false)
-}
-
-fn verify_installer(path: &Path, size: u64, expected: &str) -> Result<(), String> {
-    if !is_installer(path, size) { return Err("更新包不完整，请重新下载".into()); }
+fn verify_artifact(path: &Path, size: u64, expected: &str, require_mz: bool) -> Result<(), String> {
+    let Ok(metadata) = fs::metadata(path) else { return Err("更新包不存在".into()); };
+    if !metadata.is_file() || (size > 0 && metadata.len() != size) {
+        return Err("更新包不完整，请重新下载".into());
+    }
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 128 * 1024];
+    let mut checked_magic = !require_mz;
     loop {
         let length = file.read(&mut buffer).map_err(|e| e.to_string())?;
         if length == 0 { break; }
+        if !checked_magic {
+            if length < 2 || &buffer[..2] != b"MZ" {
+                return Err("下载内容不是有效的安装程序".into());
+            }
+            checked_magic = true;
+        }
         digest.update(&buffer[..length]);
     }
     if format!("{:x}", digest.finalize()) != expected {
@@ -196,7 +245,8 @@ fn fetch(root: &Path, info: &UpdateInfo) -> Result<String, String> {
     let directory = updates_dir(root);
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let target = directory.join(safe_name(&info.name)?);
-    if verify_installer(&target, info.size, &info.sha256).is_ok() {
+    let is_patch = info.kind == "patch";
+    if verify_artifact(&target, info.size, &info.sha256, !is_patch).is_ok() {
         return Ok(target.to_string_lossy().into_owned());
     }
     let settings = super::runtime::download_settings(root);
@@ -258,7 +308,7 @@ fn fetch(root: &Path, info: &UpdateInfo) -> Result<String, String> {
         target: &target,
         expected_size: info.size,
         expected_sha256: &info.sha256,
-        require_mz_magic: true,
+        require_mz_magic: !is_patch,
         label: &label,
         user_agent: USER_AGENT,
         cancel_msg: "已取消下载",
@@ -292,8 +342,11 @@ fn attempt(target: &Path, url: &str, proxy: &str, direct: bool, size: u64, expec
     crate::downloader::fetch(&TASK, &spec, vec![route]).map(|_| ())
 }
 
-/// Launch the installer with `/UPDATE` (no `/P`), so the whole wizard shows
-/// and the user can still change the install directory.
+/// Apply a downloaded update:
+/// - For incremental `-patch.zip`: double-check `engine_id` inside `patch-meta.json`,
+///   extract `cacer-updater.exe` from the verified archive into `%TEMP%`, and spawn it
+///   to overwrite app files in-place and relaunch Cacer without uninstalling/reinstalling.
+/// - For full `-setup.exe`: launch the NSIS installer with `/UPDATE`.
 pub fn install(root: &Path) -> Result<PathBuf, String> {
     let (recorded, info) = DOWNLOADED.lock().unwrap().clone().ok_or("请先下载更新包")?;
     let directory = updates_dir(root).canonicalize().map_err(|_| "更新缓存目录不存在".to_string())?;
@@ -302,10 +355,57 @@ pub fn install(root: &Path) -> Result<PathBuf, String> {
         return Err("更新包路径无效".into());
     }
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("").to_ascii_lowercase();
+    if info.kind == "patch" {
+        if !name.ends_with("-patch.zip") {
+            return Err("增量更新包名称无效".into());
+        }
+        verify_artifact(&path, info.size, &info.sha256, false)?;
+        let local_engine = super::runtime::manifest(root)?.engine_id;
+        let file = File::open(&path).map_err(|e| format!("无法打开补丁包：{e}"))?;
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("无效的补丁压缩包：{e}"))?;
+        {
+            let mut meta_entry = archive.by_name("patch-meta.json")
+                .map_err(|_| "补丁包缺少 patch-meta.json".to_string())?;
+            let mut meta_text = String::new();
+            meta_entry.read_to_string(&mut meta_text).map_err(|e| e.to_string())?;
+            let meta: serde_json::Value = serde_json::from_str(&meta_text).map_err(|e| e.to_string())?;
+            if meta["engine_id"].as_str() != Some(local_engine.as_str()) {
+                return Err("该补丁与当前浏览器引擎不匹配，请使用完整安装包更新".into());
+            }
+        }
+        let updater_tmp = std::env::temp_dir().join(format!("cacer-updater-{}.exe", std::process::id()));
+        {
+            let mut updater_entry = archive.by_name("cacer-updater.exe")
+                .map_err(|_| "补丁包缺少 cacer-updater.exe".to_string())?;
+            let mut out = File::create(&updater_tmp).map_err(|e| format!("无法准备更新器：{e}"))?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = updater_entry.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 { break; }
+                std::io::Write::write_all(&mut out, &buf[..n]).map_err(|e| e.to_string())?;
+            }
+        }
+        let launch_exe = root.join("cacer-manager.exe");
+        Command::new(&updater_tmp)
+            .args([
+                "--pid",
+                &std::process::id().to_string(),
+                "--install-dir",
+                &root.to_string_lossy(),
+                "--patch",
+                &path.to_string_lossy(),
+                "--launch",
+                &launch_exe.to_string_lossy(),
+            ])
+            .spawn()
+            .map_err(|e| format!("无法启动原地更新器：{e}"))?;
+        return Ok(path);
+    }
+
     if !name.ends_with("-setup.exe") {
         return Err("更新包名称无效".into());
     }
-    verify_installer(&path, info.size, &info.sha256)?;
+    verify_artifact(&path, info.size, &info.sha256, true)?;
     Command::new(&path).arg("/UPDATE").spawn().map_err(|e| format!("无法启动安装程序：{e}"))?;
     Ok(path)
 }
@@ -364,16 +464,16 @@ mod tests {
                 assert!(!target.with_extension("partial").exists());
             } else {
                 result.unwrap();
-                verify_installer(&target, 6, &expected).unwrap();
+                verify_artifact(&target, 6, &expected, true).unwrap();
             }
         }
         fs::write(&target, b"MZevil").unwrap();
-        assert!(verify_installer(&target, 6, &expected).is_err());
+        assert!(verify_artifact(&target, 6, &expected, true).is_err());
         // The execution path must recheck the bytes, not just trust download's result.
         let info = UpdateInfo {
             current: "0.1.0".into(), latest: "0.2.0".into(), notes: "".into(),
             name: "test-setup.exe".into(), url: "".into(), size: 6,
-            sha256: expected, available: true,
+            sha256: expected, available: true, kind: "installer".into(),
         };
         let root = directory.join("project");
         fs::create_dir_all(root.join("core")).unwrap();
@@ -409,5 +509,30 @@ mod tests {
         missing["assets"][1]["digest"] = "sha256:invalid".into();
         assert!(parse_release(&missing, "0.1.0").is_err());
         assert!(info.name.ends_with("-setup.exe"));
+        assert_eq!(info.kind, "installer");
+    }
+
+    #[test]
+    fn release_json_prefers_matching_engine_patch_and_falls_back_on_mismatch() {
+        let json: serde_json::Value = serde_json::from_str(r#"{
+            "tag_name": "v0.2.0",
+            "body": "notes",
+            "assets": [
+                {"name": "Cacer_0.2.0_windows_x64-setup.exe", "browser_download_url": "https://github.com/baseless1119/CacerBrowser/releases/download/v0.2.0/Cacer_0.2.0_windows_x64-setup.exe", "size": 90000000, "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                {"name": "Cacer_0.2.0_windows_x64-e7188a7ae79f5-patch.zip", "browser_download_url": "https://github.com/baseless1119/CacerBrowser/releases/download/v0.2.0/Cacer_0.2.0_windows_x64-e7188a7ae79f5-patch.zip", "size": 3500000, "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+            ]
+        }"#).unwrap();
+        let eid = "7188a7ae79f592e4000000000000000000000000000000000000000000000000";
+        let patch = parse_release_for(&json, "0.1.20", Some(eid), true).unwrap();
+        assert_eq!(patch.kind, "patch");
+        assert!(patch.name.ends_with("-patch.zip"));
+        assert_eq!(patch.size, 3500000);
+
+        let mismatch = parse_release_for(&json, "0.1.20", Some("99999999999900000000"), true).unwrap();
+        assert_eq!(mismatch.kind, "installer");
+        assert!(mismatch.name.ends_with("-setup.exe"));
+
+        let readonly = parse_release_for(&json, "0.1.20", Some(eid), false).unwrap();
+        assert_eq!(readonly.kind, "installer");
     }
 }
