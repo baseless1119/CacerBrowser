@@ -1,3 +1,4 @@
+mod downloader;
 mod runtime;
 mod fonts;
 mod task;
@@ -691,11 +692,31 @@ fn open_profile_dir(id: String) -> Result<(), String> {
 /// This deliberately does not launch anything; it only checks the local
 /// runtime required by the current development distribution.
 #[tauri::command]
-async fn environment_check() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(environment_check_sync).await.map_err(|e| e.to_string())?
+async fn environment_check(force: Option<bool>) -> Result<Value, String> {
+    let force_probe = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || environment_check_sync_impl(force_probe))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn is_verified_managed_python(root: &std::path::Path, python: &std::path::Path) -> bool {
+    let cache_dir = runtime::cache(root);
+    if !python.starts_with(&cache_dir) {
+        return false;
+    }
+    // Check either <cache>/python-<hash>/python.exe or <cache>/local-venv-<hash>/Scripts/python.exe
+    let Some(parent) = python.parent() else { return false; };
+    if parent.join(".complete").is_file() {
+        return true;
+    }
+    parent.parent().is_some_and(|grand| grand.starts_with(&cache_dir) && grand.join(".complete").is_file())
 }
 
 fn environment_check_sync() -> Result<Value, String> {
+    environment_check_sync_impl(true)
+}
+
+fn environment_check_sync_impl(force_probe: bool) -> Result<Value, String> {
     reset_python_cache();
     let root = project_root();
     let data_root = storage_root(&root);
@@ -703,16 +724,24 @@ fn environment_check_sync() -> Result<Value, String> {
     let cli = cli_path(&root);
     let profiles = data_root.join("profiles");
     let python_ok = python.is_file();
-    let detected_version = python_ok.then(|| python_version(&python)).flatten();
+    let fast_managed = !force_probe && python_ok && is_verified_managed_python(&root, &python);
+    let detected_version = if fast_managed {
+        runtime::manifest(&root).ok().map(|m| m.python_version)
+            .or_else(|| python_version(&python))
+    } else {
+        python_ok.then(|| python_version(&python)).flatten()
+    };
     let cli_ok = cli.is_file();
     let profiles_ok = profiles.is_dir() || std::fs::create_dir_all(&profiles).is_ok();
     let camoufox_exe = find_engine(&root);
     let engine_ok = camoufox_exe.is_some();
-    // Probe the import with a timeout: a slow interpreter must not freeze the UI.
-    let missing_deps = if python_ok {
-        runtime::missing_dependencies(&python, &code_root(&root), std::time::Duration::from_secs(10)).err()
-    } else {
+    // On startup, skip the heavy 2-3s `import camoufox, playwright` probe for
+    // Cacer-managed runtimes that already passed verification (`.complete`).
+    // Explicit "重新检查" passes `force=true` to run the full live probe.
+    let missing_deps = if !python_ok || fast_managed {
         None
+    } else {
+        runtime::missing_dependencies(&python, &code_root(&root), std::time::Duration::from_secs(10)).err()
     };
     let camoufox_import_ok = python_ok && missing_deps.is_none();
     let checks = vec![

@@ -238,10 +238,10 @@ export default function App() {
     return refreshRequest.current;
   }
 
-  async function checkEnvironment() {
+  async function checkEnvironment(force = false) {
     setCheckingEnvironment(true);
     try {
-      const result = await environmentCheck();
+      const result = await environmentCheck(force);
       environmentRef.current = result;
       setEnvironment(result);
       if (!result.python_detected) setManualOpen(true);
@@ -1209,7 +1209,7 @@ export default function App() {
           type="button"
           className={`sidebar-bottom ${environment && !environment.ready ? "service-warning" : ""}`}
           disabled={checkingEnvironment}
-          onClick={() => environment?.ready ? checkEnvironment() : openSettings("runtime")}
+          onClick={() => environment?.ready ? void checkEnvironment(true) : openSettings("runtime")}
           title={environment?.checks.map((item) => `${item.label}：${item.ok ? "正常" : "待处理"}`).join("\n") || "检查本机运行环境"}
         >
           <i className="health-dot" />
@@ -1249,7 +1249,7 @@ export default function App() {
             <section className="panel panel-pad" style={{ marginBottom: 16 }}>
               <div className="section-title-row block-title-row">
                 <h3 className="block-title">首次使用 · 一键配置运行环境</h3>
-                <button className="secondary compact-btn" onClick={checkEnvironment} disabled={runtimeBusy || checkingEnvironment}>重新检查</button>
+                <button className="secondary compact-btn" onClick={() => void checkEnvironment(true)} disabled={runtimeBusy || checkingEnvironment}>重新检查</button>
               </div>
               <p className="dialog-text" style={{ margin: "6px 0 14px" }}>
                 {environment.python_detected
@@ -1324,7 +1324,7 @@ export default function App() {
               onBrowsePython={browsePython}
               onApplyPython={applyPython}
               onOpenFonts={() => setView("fonts")}
-              onRecheckEnv={checkEnvironment}
+              onRecheckEnv={() => void checkEnvironment(true)}
               downloadProxy={savedDownloadProxy}
               onSaveDownloadProxy={saveDownloadProxySetting}
               onTestDownloadProxy={testProxyResult}

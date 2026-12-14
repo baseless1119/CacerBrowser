@@ -214,8 +214,8 @@ export interface HistoryItem {
   network?: string;
 }
 
-export async function environmentCheck(): Promise<EnvironmentCheck> {
-  return await invoke<EnvironmentCheck>("environment_check");
+export async function environmentCheck(force = false): Promise<EnvironmentCheck> {
+  return await invoke<EnvironmentCheck>("environment_check", { force });
 }
 
 export async function listIdentities(): Promise<Identity[]> {

@@ -636,6 +636,11 @@ pub fn test_proxy(proxy: &str) -> Result<serde_json::Value, String> {
     }))
 }
 pub(crate) fn download(root: &Path, asset: &Asset, proxy: &str, name: &str) -> Result<PathBuf, String> {
+    let parsed = reqwest::Url::parse(&asset.url).map_err(|e| e.to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("github.com")
+        || !parsed.path().starts_with("/baseless1119/CacerBrowser/releases/download/") {
+        return Err("运行时下载地址不属于项目 Release".into());
+    }
     // Check local cache first (both <sha256>.zip and manually placed original filename).
     let downloads = downloads_dir(root);
     let hashed = downloads.join(format!("{}.zip", asset.sha256));
@@ -651,49 +656,72 @@ pub(crate) fn download(root: &Path, asset: &Asset, proxy: &str, name: &str) -> R
     let settings = download_settings(root);
     let proxy = if proxy.trim().is_empty() { settings.proxy } else { proxy.to_string() };
     let system = crate::task::system_proxy_url();
-    let mut routes: Vec<(String, String, bool, String)> = Vec::new();
-    // Honor an explicit proxy first so users who configured one never stall on public mirrors.
+    let mut routes: Vec<crate::downloader::Route> = Vec::new();
     if !proxy.trim().is_empty() {
-        routes.push((asset.url.clone(), proxy, false, "指定代理".into()));
+        routes.push(crate::downloader::Route {
+            url: asset.url.clone(),
+            proxy: proxy.clone(),
+            direct: false,
+            label: "指定代理".into(),
+            key: format!("proxy:{proxy}"),
+            is_origin: true,
+            explicit_proxy: true,
+        });
     }
     if let Some(system) = system {
-        routes.push((asset.url.clone(), system, false, "系统代理".into()));
+        routes.push(crate::downloader::Route {
+            url: asset.url.clone(),
+            proxy: system.clone(),
+            direct: false,
+            label: "系统代理".into(),
+            key: format!("sysproxy:{system}"),
+            is_origin: true,
+            explicit_proxy: false,
+        });
     }
     for mirror in MIRRORS {
-        routes.push((format!("{mirror}/{}", asset.url), String::new(), true,
-            format!("镜像 {}", mirror.trim_start_matches("https://"))));
+        let host = mirror.trim_start_matches("https://");
+        routes.push(crate::downloader::Route {
+            url: format!("{mirror}/{}", asset.url),
+            proxy: String::new(),
+            direct: true,
+            label: format!("镜像 {host}"),
+            key: format!("mirror:{host}"),
+            is_origin: false,
+            explicit_proxy: false,
+        });
     }
-    routes.push((asset.url.clone(), String::new(), false, "环境代理".into()));
-    routes.push((asset.url.clone(), String::new(), true, "GitHub 直连".into()));
-    let total_routes = routes.len();
-    let mut last_error = String::new();
-    let mut not_found_count = 0usize;
-    for (idx, (url, proxy, direct, route)) in routes.into_iter().enumerate() {
-        cancelled()?;
-        let is_github_origin = url == asset.url;
-        let label = format!("{name} · 线路 {}/{total_routes}（{route}）", idx + 1);
-        progress(&format!("{label} · 正在连接…"), 0, asset.size);
-        match download_attempt(root, asset, &url, &proxy, direct, &label) {
-            Ok(path) => return Ok(path),
-            Err(error) => {
-                cancelled()?;
-                if error.starts_with("HTTP 404") {
-                    not_found_count += 1;
-                    // Stop immediately if GitHub itself or 2+ routes confirm 404:
-                    // no proxy can fix a missing remote asset.
-                    if is_github_origin || not_found_count >= 2 {
-                        return Err(format!(
-                            "远程资源不存在（HTTP 404）：{}。该版本的资源链接可能已失效，请升级到最新版本，或手动导入对应的离线压缩包。",
-                            asset.url
-                        ));
-                    }
-                }
-                last_error = format!("{route}：{error}");
-            }
-        }
-    }
-    Err(format!("所有下载线路均失败，请检查代理或镜像。{last_error}"))
+    routes.push(crate::downloader::Route {
+        url: asset.url.clone(),
+        proxy: String::new(),
+        direct: false,
+        label: "环境代理".into(),
+        key: "env-proxy".into(),
+        is_origin: true,
+        explicit_proxy: false,
+    });
+    routes.push(crate::downloader::Route {
+        url: asset.url.clone(),
+        proxy: String::new(),
+        direct: true,
+        label: "GitHub 直连".into(),
+        key: "direct".into(),
+        is_origin: true,
+        explicit_proxy: false,
+    });
+    let spec = crate::downloader::FetchSpec {
+        target: &hashed,
+        expected_size: asset.size,
+        expected_sha256: &asset.sha256,
+        require_mz_magic: false,
+        label: name,
+        user_agent: "Cacer-runtime",
+        cancel_msg: "已取消，可重新尝试",
+        origin_url: &asset.url,
+    };
+    crate::downloader::fetch(&TASK, &spec, routes)
 }
+#[cfg(test)]
 fn download_attempt(root: &Path, asset: &Asset, request_url: &str, proxy: &str, direct: bool, name: &str) -> Result<PathBuf, String> {
     let url = reqwest::Url::parse(&asset.url).map_err(|e| e.to_string())?;
     if url.scheme() != "https" || url.host_str() != Some("github.com")
@@ -706,88 +734,26 @@ fn download_attempt(root: &Path, asset: &Asset, request_url: &str, proxy: &str, 
     if matches_asset(&target, asset)? {
         return Ok(target);
     }
-    let partial = downloads.join(format!("{}.partial", asset.sha256));
-    let request_url = request_url.to_string();
-    let proxy = proxy.to_string();
-    let name = name.to_string();
-    let expected_size = asset.size;
-    let expected_sha = asset.sha256.clone();
-    let partial_worker = partial.clone();
-    let target_worker = target.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
-    // Spawn on the async runtime and poll cancellation on this thread so clicking
-    // cancel aborts in-flight TCP connects/reads immediately (< 100ms).
-    let handle = tauri::async_runtime::spawn(async move {
-        let outcome = async {
-            let mut builder = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(8))
-                .read_timeout(Duration::from_secs(20))
-                .timeout(Duration::from_secs(7200))
-                .user_agent("Cacer-runtime");
-            if direct { builder = builder.no_proxy(); }
-            if !proxy.trim().is_empty() {
-                builder = builder.proxy(reqwest::Proxy::all(proxy.trim()).map_err(|e| e.to_string())?);
-            }
-            let client = builder.build().map_err(|e| e.to_string())?;
-            let response = client.get(&request_url).send().await
-                .map_err(|e| format!("下载失败：{e}"))?;
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                return Err("HTTP 404 Not Found（资源不存在）".into());
-            }
-            let mut response = response.error_for_status()
-                .map_err(|e| format!("下载失败：{e}"))?;
-            if let Some(length) = response.content_length() {
-                if length != expected_size { return Err("下载大小与清单不一致".into()); }
-            }
-            let mut output = File::create(&partial_worker).map_err(|e| e.to_string())?;
-            let mut digest = Sha256::new();
-            let mut downloaded = 0u64;
-            let started = std::time::Instant::now();
-            progress(&name, 0, expected_size);
-            loop {
-                cancelled()?;
-                let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? else { break; };
-                downloaded += chunk.len() as u64;
-                if downloaded > expected_size { return Err("下载内容超出预期大小".into()); }
-                output.write_all(&chunk).map_err(|e| e.to_string())?;
-                digest.update(&chunk);
-                let elapsed = started.elapsed().as_secs_f64();
-                let status_label = if elapsed >= 0.4 {
-                    let speed = downloaded as f64 / elapsed;
-                    let speed_text = if speed >= 1024.0 * 1024.0 {
-                        format!("{:.1} MB/s", speed / 1024.0 / 1024.0)
-                    } else {
-                        format!("{:.0} KB/s", speed / 1024.0)
-                    };
-                    format!("{name} · {speed_text}")
-                } else {
-                    name.clone()
-                };
-                progress(&status_label, downloaded, expected_size);
-            }
-            if downloaded != expected_size || format!("{:x}", digest.finalize()) != expected_sha {
-                return Err("SHA256 校验失败，请重试".into());
-            }
-            drop(output);
-            if target_worker.exists() { fs::remove_file(&target_worker).map_err(|e| e.to_string())?; }
-            fs::rename(&partial_worker, &target_worker).map_err(|e| e.to_string())?;
-            Ok(target_worker)
-        }.await;
-        let _ = tx.send(outcome);
-    });
-    let result = loop {
-        if TASK.is_cancelled() {
-            handle.abort();
-            break Err("已取消，可重新尝试".into());
-        }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(outcome) => break outcome,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err("下载任务已中止".into()),
-        }
+    let route = crate::downloader::Route {
+        url: request_url.to_string(),
+        proxy: proxy.to_string(),
+        direct,
+        label: name.to_string(),
+        key: format!("test:{request_url}"),
+        is_origin: request_url == asset.url,
+        explicit_proxy: !proxy.trim().is_empty(),
     };
-    if result.is_err() { let _ = fs::remove_file(&partial); }
-    result
+    let spec = crate::downloader::FetchSpec {
+        target: &target,
+        expected_size: asset.size,
+        expected_sha256: &asset.sha256,
+        require_mz_magic: false,
+        label: name,
+        user_agent: "Cacer-runtime",
+        cancel_msg: "已取消，可重新尝试",
+        origin_url: &asset.url,
+    };
+    crate::downloader::fetch(&TASK, &spec, vec![route])
 }
 pub(crate) fn extract(archive: &Path, target: &Path, limit: u64) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(File::open(archive).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
