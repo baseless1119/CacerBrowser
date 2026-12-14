@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import type { Identity } from "../api";
-import { APP_ICON, OS_ICONS, OS_LABELS, inlineNote } from "../constants";
+import { APP_ICON, OS_LABELS, inlineNote } from "../constants";
 import Flag from "../Flag";
 import InfoTip from "../InfoTip";
+import { MoreIcon, OsIcon, PlusIcon, SearchIcon } from "../components/Icons";
 import { ButtonLabel, PendingButton } from "../components/Ui";
 
 type FilterMode = "all" | "running" | "proxy";
@@ -138,7 +139,7 @@ export default function EnvironmentsView(props: {
             />
           )}
           <PendingButton className="secondary" onClick={props.onImport} disabled={props.busy.size > 0} busy={props.busy.has("import-file")} idle="导入身份" pending="导入中…" />
-          <button className="primary large" onClick={props.onCreate}>＋ 新建环境</button>
+          <button className="primary large" onClick={props.onCreate}><PlusIcon size={15} />新建环境</button>
         </div>
       </div>
 
@@ -146,7 +147,7 @@ export default function EnvironmentsView(props: {
         <div className="toolbar">
           <div className="toolbar-left">
             <div className="search-box">
-              <span>⌕</span>
+              <SearchIcon size={15} />
               <input
                 ref={searchRef}
                 value={search}
@@ -200,7 +201,7 @@ export default function EnvironmentsView(props: {
               </div>
             ) : (
               <div className="empty-actions">
-                <button className="primary" onClick={props.onCreate}>＋ 新建环境</button>
+                <button className="primary" onClick={props.onCreate}><PlusIcon size={14} />新建环境</button>
                 <PendingButton className="secondary" onClick={props.onImport} disabled={props.busy.size > 0} busy={props.busy.has("import-file")} idle="导入身份包" pending="导入中…" />
               </div>
             )}
@@ -242,7 +243,7 @@ export default function EnvironmentsView(props: {
                           <i />{it.status === "starting" ? "启动中" : it.running ? "运行中" : "已停止"}
                         </span>
                       </td>
-                      <td><span className="device"><b>{OS_ICONS[it.os] ?? "◈"}</b>{OS_LABELS[it.os] ?? it.os}</span></td>
+                      <td><span className="device"><span className="device-icon"><OsIcon os={it.os} size={14} /></span>{OS_LABELS[it.os] ?? it.os}</span></td>
                       <td><span className="network" title={it.proxy_node ?? it.proxy_server ?? undefined}><i className={it.network_mode === "direct" ? "direct" : "proxy"} />{it.network_mode === "direct" ? "直连" : it.proxy_node ?? "代理"}</span></td>
                       <td><span className="locale"><Flag country={it.country} size={17} /> {it.country || "自动"}<small>{it.languages?.[0] ?? it.locale}</small></span></td>
                       <td>
@@ -258,7 +259,7 @@ export default function EnvironmentsView(props: {
                             title="更多操作"
                             onClick={(e) => openRowMenu(e, it.id)}
                           >
-                            ⋯
+                            <MoreIcon size={16} />
                           </button>
                         </div>
                       </td>

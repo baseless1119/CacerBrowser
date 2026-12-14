@@ -1,6 +1,6 @@
 [package]
 name = "shadowfox-manager"
-version = "0.1.18"
+version = "0.1.19"
 description = "Cacer fingerprint-identity browser manager"
 edition = "2021"
 

@@ -10,7 +10,7 @@ import {
   proxyDelete, proxyImport, proxyNodes, proxyRefresh, proxyRename, proxySetCore, proxySources, rebuildIdentity, reorderIdentities, stopIdentity, stopAllIdentities, type EnvironmentCheck,
 } from "./api";
 import {
-  APP_ICON, COUNTRY_OPTIONS, CREATE_PRESETS, DOWNLOAD_ROUTES_FAILED, EVENT_LABEL, EXT_SOURCE_LABEL, OS_ICONS, OS_LABELS, VIEW_LABEL,
+  APP_ICON, COUNTRY_OPTIONS, CREATE_PRESETS, DOWNLOAD_ROUTES_FAILED, EVENT_LABEL, EXT_SOURCE_LABEL, OS_LABELS, VIEW_LABEL,
   cleanError, formatSize, formatUsers, loadCreateDefaults, safeFileStem, saveCreateDefaults,
   type SettingsTab, type View,
 } from "./constants";
@@ -19,6 +19,11 @@ import Flag from "./Flag";
 import InfoTip from "./InfoTip";
 import Modal from "./Modal";
 import { IdentityFormFields, type IdentityFormData, type NetChoice } from "./components/IdentityForm";
+import {
+  ActivityIcon, CheckShieldIcon, ClockIcon, DownloadIcon, FontIcon, HomeIcon,
+  LayersIcon, MoonIcon, NetworkIcon, OsIcon, PlusIcon, PuzzleIcon, RefreshIcon,
+  SettingsIcon, SunIcon, UpdateIcon,
+} from "./components/Icons";
 import { DownloadProgress, EnvChecks, Icon, PendingButton, SectionTitle, type EnvCardAction } from "./components/Ui";
 import { useDialogs } from "./hooks/useDialogs";
 import DownloadsView from "./views/DownloadsView";
@@ -65,6 +70,10 @@ export default function App() {
   const refreshQueued = useRef(false);
   const [view, setView] = useState<View>("environments");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("data");
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try { return window.localStorage.getItem("cacer.theme") === "dark" ? "dark" : "light"; }
+    catch { return "light"; }
+  });
 
   // Modals & forms
   const [showCreate, setShowCreate] = useState(false);
@@ -132,6 +141,10 @@ export default function App() {
 
   const hasActive = identities.some((it) => it.running || it.status === "starting");
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try { window.localStorage.setItem("cacer.theme", theme); } catch { /* ignore */ }
+  }, [theme]);
   useEffect(() => {
     // Instant (<2ms) native-Rust snapshot so the home screen renders all
     // environments immediately without flashing an empty state while Python boots.
@@ -1192,16 +1205,16 @@ export default function App() {
         <div className="brand"><img className="brand-mark" src={APP_ICON} alt="" /><div><strong>Cacer</strong><span>隐私浏览工作台</span></div></div>
         <nav className="nav">
           <div className="nav-group-title">工作台</div>
-          <a className={`nav-item ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}><Icon>⌂</Icon>总览</a>
-          <a className={`nav-item ${view === "environments" ? "active" : ""}`} onClick={() => setView("environments")}><Icon>▦</Icon>浏览器环境<span className="nav-count">{identities.length}</span></a>
-          <a className={`nav-item ${view === "proxy" ? "active" : ""}`} onClick={() => setView("proxy")}><Icon>⌁</Icon>代理管理</a>
-          <a className={`nav-item ${view === "extensions" ? "active" : ""}`} onClick={() => setView("extensions")}><Icon>⧩</Icon>扩展中心<span className="nav-count">{extItems.length}</span></a>
-          <a className={`nav-item ${view === "downloads" ? "active" : ""}`} onClick={() => setView("downloads")}><Icon>↓</Icon>下载记录{downloads.length > 0 && <span className="nav-count">{downloads.length}</span>}</a>
-          <a className={`nav-item ${view === "history" ? "active" : ""}`} onClick={() => setView("history")}><Icon>◷</Icon>启动记录</a>
+          <a className={`nav-item ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}><Icon><HomeIcon /></Icon>总览</a>
+          <a className={`nav-item ${view === "environments" ? "active" : ""}`} onClick={() => setView("environments")}><Icon><LayersIcon /></Icon>浏览器环境<span className="nav-count">{identities.length}</span></a>
+          <a className={`nav-item ${view === "proxy" ? "active" : ""}`} onClick={() => setView("proxy")}><Icon><NetworkIcon /></Icon>代理管理</a>
+          <a className={`nav-item ${view === "extensions" ? "active" : ""}`} onClick={() => setView("extensions")}><Icon><PuzzleIcon /></Icon>扩展中心<span className="nav-count">{extItems.length}</span></a>
+          <a className={`nav-item ${view === "downloads" ? "active" : ""}`} onClick={() => setView("downloads")}><Icon><DownloadIcon /></Icon>下载记录{downloads.length > 0 && <span className="nav-count">{downloads.length}</span>}</a>
+          <a className={`nav-item ${view === "history" ? "active" : ""}`} onClick={() => setView("history")}><Icon><ClockIcon /></Icon>启动记录</a>
           <div className="nav-group-title second">系统</div>
-          <a className={`nav-item ${view === "fonts" ? "active" : ""}`} onClick={() => setView("fonts")}><Icon>文</Icon>字体库</a>
+          <a className={`nav-item ${view === "fonts" ? "active" : ""}`} onClick={() => setView("fonts")}><Icon><FontIcon /></Icon>字体库</a>
           <a className={`nav-item ${view === "settings" ? "active" : ""}`} onClick={() => openSettings(environment && !environment.ready ? "runtime" : "data")}>
-            <Icon>⚙</Icon>设置
+            <Icon><SettingsIcon /></Icon>设置
             {((environment && !environment.ready) || update?.available) && <i className="nav-badge-dot" />}
           </a>
         </nav>
@@ -1237,10 +1250,20 @@ export default function App() {
               disabled={checkingUpdate}
               onClick={() => (update?.available ? setShowUpdate(true) : void manualCheckUpdate())}
             >
-              <span className="update-glyph">{checkingUpdate ? "◌" : "⤓"}</span>
+              <span className="update-glyph">{checkingUpdate ? <RefreshIcon size={15} /> : <UpdateIcon size={16} />}</span>
               {update?.available && <i className="update-dot" />}
             </button>
-            <button className="icon-button" title="刷新当前页面" onClick={refreshCurrentView}>↻</button>
+            <button
+              type="button"
+              className="icon-button"
+              title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            >
+              {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+            </button>
+            <button type="button" className="icon-button" title="刷新当前页面" onClick={refreshCurrentView}>
+              <RefreshIcon size={15} />
+            </button>
           </div>
         </header>
 
@@ -1338,13 +1361,13 @@ export default function App() {
             <>
               <div className="page-heading">
                 <div><div className="eyebrow">DASHBOARD</div><h1>总览</h1></div>
-                <button className="primary large" onClick={openCreate}>＋ 新建环境</button>
+                <button className="primary large" onClick={openCreate}><PlusIcon size={15} />新建环境</button>
               </div>
               <section className="stats">
-                <button type="button" className="stat-card clickable" onClick={() => setView("environments")}><span className="stat-icon purple">▦</span><div><span>全部环境</span><strong>{identities.length}</strong></div></button>
-                <button type="button" className="stat-card clickable" onClick={() => setView("environments")}><span className="stat-icon green">●</span><div><span>正在运行</span><strong>{runningList.length}</strong></div></button>
-                <button type="button" className="stat-card clickable" onClick={() => setView("proxy")}><span className="stat-icon blue">⌁</span><div><span>已配置代理</span><strong>{proxyEnvs.length}</strong></div></button>
-                <button type="button" className="stat-card clickable" onClick={() => openSettings("runtime")}><span className="stat-icon orange">✓</span><div><span>服务状态</span><strong className="status-text">{environment?.ready ? "正常" : "待检查"}</strong></div></button>
+                <button type="button" className="stat-card clickable" onClick={() => setView("environments")}><span className="stat-icon purple"><LayersIcon size={18} /></span><div><span>全部环境</span><strong>{identities.length}</strong></div></button>
+                <button type="button" className="stat-card clickable" onClick={() => setView("environments")}><span className="stat-icon green"><ActivityIcon size={18} /></span><div><span>正在运行</span><strong>{runningList.length}</strong></div></button>
+                <button type="button" className="stat-card clickable" onClick={() => setView("proxy")}><span className="stat-icon blue"><NetworkIcon size={18} /></span><div><span>已配置代理</span><strong>{proxyEnvs.length}</strong></div></button>
+                <button type="button" className="stat-card clickable" onClick={() => openSettings("runtime")}><span className="stat-icon orange"><CheckShieldIcon size={18} /></span><div><span>服务状态</span><strong className="status-text">{environment?.ready ? "正常" : "待检查"}</strong></div></button>
               </section>
               <section className="panel panel-pad">
                 <div className="section-title-row block-title-row">
@@ -1514,7 +1537,7 @@ export default function App() {
               </div>
               <section className="panel">
                 {history.length === 0
-                  ? <div className="empty"><div className="empty-mark">◷</div><h3>暂无启动记录</h3><p>启动任意环境后，这里会显示时间、网络方式与事件。</p></div>
+                  ? <div className="empty"><div className="empty-mark"><ClockIcon size={28} /></div><h3>暂无启动记录</h3><p>启动任意环境后，这里会显示时间、网络方式与事件。</p></div>
                   : <div className="table-wrap"><table><thead><tr><th>时间</th><th>环境</th><th>事件</th><th>网络</th></tr></thead><tbody>{history.map((item, index) => <tr key={`${item.at}-${item.id}-${index}`}><td>{item.at}</td><td><div className="profile-cell"><div><strong>{item.name || item.id}</strong><span>{item.id}</span></div></div></td><td><span className={`status ${item.event === "launch" ? "online" : "offline"}`}><i />{EVENT_LABEL[item.event] ?? item.event}</span></td><td>{item.network ?? "—"}</td></tr>)}</tbody></table></div>}
               </section>
             </>
@@ -1579,9 +1602,9 @@ export default function App() {
             </SectionTitle>
             <div className="fpinfo">
               <span><Flag country={editTarget.country} size={16} /> {editTarget.country || "自动地区"}</span>
-              <span>{OS_ICONS[editTarget.os]} {OS_LABELS[editTarget.os] ?? editTarget.os}</span>
-              <span>◷ {editTarget.timezone}</span>
-              <span>文 {editTarget.languages?.[0] ?? editTarget.locale}</span>
+              <span><OsIcon os={editTarget.os} size={14} /> {OS_LABELS[editTarget.os] ?? editTarget.os}</span>
+              <span><ClockIcon size={13} /> {editTarget.timezone}</span>
+              <span><FontIcon size={13} /> {editTarget.languages?.[0] ?? editTarget.locale}</span>
             </div>
           </section>
           <IdentityFormFields

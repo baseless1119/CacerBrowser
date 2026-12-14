@@ -1,5 +1,6 @@
 import type { DownloadRecord } from "../api";
 import { formatSize } from "../constants";
+import { DownloadIcon } from "../components/Icons";
 
 interface DownloadsViewProps {
   items: DownloadRecord[];
@@ -27,7 +28,7 @@ export default function DownloadsView({ items, onRefresh, onClear, onOpen, onRev
       <section className="panel">
         {items.length === 0 ? (
           <div className="empty">
-            <div className="empty-mark">↓</div>
+            <div className="empty-mark"><DownloadIcon size={28} /></div>
             <h3>暂无下载记录</h3>
             <p>在浏览器中下载文件后，这里会自动记录文件名、大小与保存位置，并支持一键定位文件夹。</p>
           </div>
