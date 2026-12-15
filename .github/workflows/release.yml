@@ -182,29 +182,7 @@ jobs:
           Copy-Item -LiteralPath $installers[0].FullName -Destination (Join-Path release-assets $name)
 
           # Package lightweight incremental hot-update patch (~3-4 MB, excludes unchanged Camoufox engine).
-          python -c "
-          import json, os, zipfile
-          from pathlib import Path
-          ver = os.environ['RELEASE_VERSION']
-          res = Path('manager/src-tauri/resources')
-          rel = Path('manager/src-tauri/target/x86_64-pc-windows-msvc/release')
-          manifest = json.loads((res / 'runtime/manifest.json').read_text(encoding='utf-8'))
-          eid = manifest['engine_id']
-          patch_name = f'Cacer_{ver}_windows_x64-e{eid[:12]}-patch.zip'
-          patch_path = Path('release-assets') / patch_name
-          with zipfile.ZipFile(patch_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-              zf.writestr('patch-meta.json', json.dumps({'version': ver, 'engine_id': eid}, indent=2))
-              zf.write(rel / 'cacer-manager.exe', 'cacer-manager.exe')
-              zf.write(rel / 'cacer-updater.exe', 'cacer-updater.exe')
-              for p in sorted((res / 'core').rglob('*')):
-                  if p.is_file() and '__pycache__' not in p.parts:
-                      zf.write(p, f'resources/core/{p.relative_to(res / \"core\").as_posix()}')
-              for fname in ('manifest.json', 'requirements.txt'):
-                  f = res / 'runtime' / fname
-                  if f.is_file():
-                      zf.write(f, f'resources/runtime/{fname}')
-          print('Created incremental patch:', patch_path, patch_path.stat().st_size)
-          "
+          python tools/package_patch.py --version $env:RELEASE_VERSION
           if ($LASTEXITCODE -ne 0) { throw 'Incremental patch packaging failed' }
 
           Get-ChildItem release-assets -File | Sort-Object Name | ForEach-Object {
