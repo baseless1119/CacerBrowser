@@ -22,7 +22,7 @@ import { IdentityFormFields, type IdentityFormData, type NetChoice } from "./com
 import {
   ActivityIcon, CheckShieldIcon, ClockIcon, DownloadIcon, FontIcon, HomeIcon,
   LayersIcon, MoonIcon, NetworkIcon, OsIcon, PlusIcon, PuzzleIcon, RefreshIcon,
-  SettingsIcon, SunIcon, UpdateIcon,
+  SettingsIcon, SpinnerIcon, SunIcon, UpdateIcon,
 } from "./components/Icons";
 import { DownloadProgress, EnvChecks, Icon, PendingButton, SectionTitle, type EnvCardAction } from "./components/Ui";
 import { useDialogs } from "./hooks/useDialogs";
@@ -1258,7 +1258,7 @@ export default function App() {
               disabled={checkingUpdate}
               onClick={() => (update?.available ? setShowUpdate(true) : void manualCheckUpdate())}
             >
-              <span className="update-glyph">{checkingUpdate ? <RefreshIcon size={15} /> : <UpdateIcon size={16} />}</span>
+              <span className="update-glyph">{checkingUpdate ? <SpinnerIcon size={16} /> : <UpdateIcon size={16} />}</span>
               {update?.available && <i className="update-dot" />}
             </button>
             <button

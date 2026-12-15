@@ -563,10 +563,15 @@ input:focus, select:focus, textarea:focus { background: var(--surface); border-c
 
 /* ---- Update indicator & theme button ----------------------------------- */
 .update-button { position: relative; }
+.update-glyph {
+  width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center;
+  line-height: 0; transform-origin: center center;
+}
+.update-glyph svg { display: block; }
 .update-button.idle { color: var(--muted); }
 .update-button.idle:hover { color: var(--primary-text); }
 .update-button.checking { color: var(--primary); }
-.update-button.checking .update-glyph { display: inline-flex; animation: cacer-spin 1.1s linear infinite; }
+.update-button.checking .update-glyph { animation: cacer-spin 0.9s linear infinite; }
 .update-button.available {
   color: var(--primary-text); background: var(--primary-soft); border-color: var(--primary-border);
 }
