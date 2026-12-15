@@ -225,6 +225,9 @@ fn rank_probed_routes(routes: &[Route], outcomes: &[ProbeOutcome], last_good: Op
 async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> Result<Vec<(usize, bool)>, String> {
     if routes.len() <= 1 {
         if routes.is_empty() { return Ok(Vec::new()); }
+        if expected_size < MIN_RANGED_SIZE {
+            return Ok(vec![(0, false)]);
+        }
         let r = &routes[0];
         let supports_range = match build_client(&r.proxy, r.direct, user_agent, 5, 5, 8) {
             Ok(client) => match client.head(&r.url).send().await {
