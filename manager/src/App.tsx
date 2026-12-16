@@ -21,7 +21,7 @@ import Modal from "./Modal";
 import { IdentityFormFields, type IdentityFormData, type NetChoice } from "./components/IdentityForm";
 import {
   ActivityIcon, CheckShieldIcon, ClockIcon, DownloadIcon, FontIcon, HomeIcon,
-  LayersIcon, MoonIcon, NetworkIcon, OsIcon, PlusIcon, PuzzleIcon, RefreshIcon,
+  LayersIcon, MoonIcon, NetworkIcon, OsIcon, PlusIcon, PuzzleIcon,
   SettingsIcon, SpinnerIcon, SunIcon, UpdateIcon,
 } from "./components/Icons";
 import { DownloadProgress, EnvChecks, Icon, PendingButton, SectionTitle, type EnvCardAction } from "./components/Ui";
@@ -1197,16 +1197,6 @@ export default function App() {
   const runningList = identities.filter((it) => it.running || it.status === "starting");
   const proxyEnvs = identities.filter((it) => it.network_mode === "proxy");
 
-  function refreshCurrentView() {
-    void refresh(true);
-    if (view === "proxy") void loadProxy();
-    else if (view === "extensions") void loadExtensions();
-    else if (view === "downloads") void loadDownloads();
-    else if (view === "history") void loadHistory();
-    else if (view === "fonts") void loadFontPlan();
-    else if (view === "settings" || view === "overview") void loadData();
-  }
-
   return (
     <main className="app-shell">
       <aside className="sidebar">
@@ -1226,19 +1216,41 @@ export default function App() {
             {((environment && !environment.ready) || update?.available) && <i className="nav-badge-dot" />}
           </a>
         </nav>
-        <button
-          type="button"
-          className={`sidebar-bottom ${environment && !environment.ready ? "service-warning" : ""}`}
-          disabled={checkingEnvironment}
-          onClick={() => environment?.ready ? void checkEnvironment(true) : openSettings("runtime")}
-          title={environment?.checks.map((item) => `${item.label}：${item.ok ? "正常" : "待处理"}`).join("\n") || "检查本机运行环境"}
-        >
-          <i className="health-dot" />
-          <div>
-            <strong aria-live="polite">{checkingEnvironment ? "正在检测…" : environment?.ready ? "本地服务正常" : "需要检查环境"}</strong>
-            <span>Cacer {appVersion}{!checkingEnvironment && !environment?.ready && " · 前往配置"}</span>
-          </div>
-        </button>
+        <div className={`sidebar-bottom ${environment && !environment.ready ? "service-warning" : ""}`}>
+          <button
+            type="button"
+            className="sidebar-service-btn"
+            disabled={checkingEnvironment}
+            onClick={() => environment?.ready ? void checkEnvironment(true) : openSettings("runtime")}
+            title={[
+              `Cacer v${appVersion}`,
+              ...(environment?.checks.map((item) => `${item.label}：${item.ok ? "正常" : "待处理"}`) ?? ["检查本机运行环境"]),
+            ].join("\n")}
+          >
+            <i className="health-dot" />
+            <div className="sidebar-service-text">
+              <strong aria-live="polite">{checkingEnvironment ? "正在检测…" : environment?.ready ? "本地服务正常" : "需要检查环境"}</strong>
+              {!checkingEnvironment && !environment?.ready && <span>点击前往配置</span>}
+              {environment?.ready && update?.available && <span className="sidebar-update-hint">新版本 v{update.latest}</span>}
+            </div>
+          </button>
+          <button
+            type="button"
+            className={`icon-button sidebar-update-btn update-button ${checkingUpdate ? "checking" : update?.available ? "available" : "idle"}`}
+            title={
+              checkingUpdate
+                ? "正在后台检测更新…"
+                : update?.available
+                  ? `发现新版本 v${update.latest}（当前 v${appVersion}），点击更新`
+                  : `检查更新（当前 v${appVersion}）`
+            }
+            disabled={checkingUpdate}
+            onClick={() => (update?.available ? setShowUpdate(true) : void manualCheckUpdate())}
+          >
+            <span className="update-glyph">{checkingUpdate ? <SpinnerIcon size={15} /> : <UpdateIcon size={16} />}</span>
+            {update?.available && <i className="update-dot" />}
+          </button>
+        </div>
       </aside>
 
       <section className="workspace">
@@ -1247,30 +1259,11 @@ export default function App() {
           <div className="top-actions">
             <button
               type="button"
-              className={`icon-button update-button ${checkingUpdate ? "checking" : update?.available ? "available" : "idle"}`}
-              title={
-                checkingUpdate
-                  ? "正在后台检测更新…"
-                  : update?.available
-                    ? `发现新版本 v${update.latest}，点击立即更新`
-                    : `检查更新（当前 v${appVersion}）`
-              }
-              disabled={checkingUpdate}
-              onClick={() => (update?.available ? setShowUpdate(true) : void manualCheckUpdate())}
-            >
-              <span className="update-glyph">{checkingUpdate ? <SpinnerIcon size={16} /> : <UpdateIcon size={16} />}</span>
-              {update?.available && <i className="update-dot" />}
-            </button>
-            <button
-              type="button"
               className="icon-button"
               title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             >
               {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
-            </button>
-            <button type="button" className="icon-button" title="刷新当前页面" onClick={refreshCurrentView}>
-              <RefreshIcon size={15} />
             </button>
           </div>
         </header>

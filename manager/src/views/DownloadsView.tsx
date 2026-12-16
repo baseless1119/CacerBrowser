@@ -49,8 +49,8 @@ export default function DownloadsView({ items, onRefresh, onClear, onOpen, onRev
                 {items.map((item) => (
                   <tr key={item.id}>
                     <td>
-                      <div className="profile-cell">
-                        <div>
+                      <div className="profile-cell" title={item.path || item.directory || undefined}>
+                        <div className="download-name-cell">
                           <strong>{item.filename}</strong>
                           <span>{item.directory || "—"}</span>
                         </div>

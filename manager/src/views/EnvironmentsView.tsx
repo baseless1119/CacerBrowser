@@ -208,9 +208,9 @@ export default function EnvironmentsView(props: {
           </div>
         ) : (
           <div className="table-wrap">
-            <table>
+            <table className="env-table">
               <thead>
-                <tr><th>环境</th><th>状态</th><th>设备</th><th>网络</th><th>地区 / 语言</th><th className="actions-head">操作</th></tr>
+                <tr><th>环境</th><th>设备</th><th>网络</th><th>地区 / 语言</th><th className="actions-head">操作</th></tr>
               </thead>
               <tbody>
                 {visible.map((it) => {
@@ -228,20 +228,23 @@ export default function EnvironmentsView(props: {
                       <td>
                         <div className="profile-cell">
                           <div className="country-avatar"><Flag country={it.country} size={26} /></div>
-                          <div>
-                            <button type="button" className="profile-name-btn" onClick={() => props.onEdit(it)} title="点击编辑环境">
-                              {it.name || it.id}
-                            </button>
+                          <div className="profile-meta">
+                            <div className="profile-name-row">
+                              <button type="button" className="profile-name-btn" onClick={() => props.onEdit(it)} title="点击编辑环境">
+                                {it.name || it.id}
+                              </button>
+                              {live && (
+                                <i
+                                  className={`live-dot ${it.status === "starting" ? "starting" : "online"}`}
+                                  title={it.status === "starting" ? "启动中" : "运行中"}
+                                />
+                              )}
+                            </div>
                             <span onMouseEnter={(e) => props.onShowNoteTip(e, it.note)} onMouseLeave={props.onHideNoteTip}>
                               {inlineNote(it.note) || `创建于 ${it.created_at?.slice(0, 10) ?? "—"}`}
                             </span>
                           </div>
                         </div>
-                      </td>
-                      <td>
-                        <span className={`status ${it.status === "starting" ? "starting" : it.running ? "online" : "offline"}`}>
-                          <i />{it.status === "starting" ? "启动中" : it.running ? "运行中" : "已停止"}
-                        </span>
                       </td>
                       <td><span className="device"><span className="device-icon"><OsIcon os={it.os} size={14} /></span>{OS_LABELS[it.os] ?? it.os}</span></td>
                       <td><span className="network" title={it.proxy_node ?? it.proxy_server ?? undefined}><i className={it.network_mode === "direct" ? "direct" : "proxy"} />{it.network_mode === "direct" ? "直连" : it.proxy_node ?? "代理"}</span></td>
@@ -251,12 +254,11 @@ export default function EnvironmentsView(props: {
                           {live
                             ? <button className="action stop-action" disabled={props.busy.has(`stop-${it.id}`) || props.busy.has(`launch-${it.id}`)} aria-busy={props.busy.has(`stop-${it.id}`)} onClick={() => props.onStop(it.id)}><ButtonLabel busy={props.busy.has(`stop-${it.id}`)} idle={it.status === "starting" ? "取消" : "停止"} pending={it.status === "starting" ? "取消中…" : "停止中…"} /></button>
                             : <button className="action launch-action" disabled={props.busy.has(`launch-${it.id}`) || props.busy.has(`stop-${it.id}`)} aria-busy={props.busy.has(`launch-${it.id}`)} onClick={() => props.onLaunch(it.id)}><ButtonLabel busy={props.busy.has(`launch-${it.id}`)} idle="启动" pending="启动中…" /></button>}
-                          <button className="more-action" onClick={() => props.onEdit(it)}>编辑</button>
                           <button
                             type="button"
                             className={`more-action row-menu-btn ${menuOpen?.id === it.id ? "open" : ""}`}
                             aria-label="更多操作"
-                            title="更多操作"
+                            title="更多操作（含编辑）"
                             onClick={(e) => openRowMenu(e, it.id)}
                           >
                             <MoreIcon size={16} />

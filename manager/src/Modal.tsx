@@ -28,11 +28,11 @@ export default function Modal(props: {
       }}
     >
       <div className="modal">
+        <div className="modal-head">
+          <h2>{props.title}</h2>
+          <button type="button" className="icon-button" disabled={props.closeDisabled} onClick={props.onClose} aria-label="关闭">×</button>
+        </div>
         <div className="modal-scroll">
-          <div className="modal-head">
-            <h2>{props.title}</h2>
-            <button className="icon-button" disabled={props.closeDisabled} onClick={props.onClose} aria-label="关闭">×</button>
-          </div>
           {props.children}
         </div>
       </div>
