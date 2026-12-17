@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: manager/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.7'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements-runtime.txt
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager/src-tauri
+
+      - name: Check frontend (TypeScript & Vite build)
+        working-directory: manager
+        run: |
+          npm ci --include=dev
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+          npm exec -- tsc --noEmit --project tsconfig.json
+          if ($LASTEXITCODE -ne 0) { throw 'TypeScript checks failed' }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw 'Vite frontend build failed' }
+
+      - name: Check backend and release tools (Python)
+        run: |
+          python -m pip install -r requirements-runtime.txt pytest fonttools==4.60.1
+          if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed' }
+          python -m pytest checks -q -p no:cacheprovider
+          if ($LASTEXITCODE -ne 0) { throw 'Backend checks failed' }
+          python -m py_compile tools/package_patch.py tools/release.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release helper syntax check failed' }
+
+      - name: Check Rust binaries and unit tests
+        run: |
+          # Tauri's build script expects bundled resource directories to exist.
+          New-Item -ItemType Directory -Force manager/src-tauri/resources/core, manager/src-tauri/resources/runtime | Out-Null
+          cargo test --manifest-path manager/src-tauri/Cargo.toml --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Rust unit tests failed' }
+          cargo check --manifest-path manager/src-tauri/Cargo.toml --bins
+          if ($LASTEXITCODE -ne 0) { throw 'Rust binary compilation check failed' }

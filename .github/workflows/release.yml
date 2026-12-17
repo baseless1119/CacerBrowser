@@ -81,6 +81,10 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager/src-tauri
+
       - name: Set version from tag
         id: version
         shell: python
