@@ -22,7 +22,7 @@ import { IdentityFormFields, type IdentityFormData, type NetChoice } from "./com
 import {
   ActivityIcon, CheckShieldIcon, ClockIcon, DownloadIcon, FontIcon, HomeIcon,
   LayersIcon, MoonIcon, NetworkIcon, OsIcon, PlusIcon, PuzzleIcon,
-  SettingsIcon, SpinnerIcon, SunIcon, UpdateIcon,
+  SettingsIcon, SunIcon, UpdateIcon,
 } from "./components/Icons";
 import { DownloadProgress, EnvChecks, Icon, PendingButton, SectionTitle, type EnvCardAction } from "./components/Ui";
 import { useDialogs } from "./hooks/useDialogs";
@@ -156,11 +156,9 @@ export default function App() {
       .catch(() => {});
     void loadDownloads();
     checkEnvironment();
-    setCheckingUpdate(true);
     checkUpdate()
       .then((info) => { setUpdate(info); })
-      .catch(() => {})
-      .finally(() => setCheckingUpdate(false));
+      .catch(() => {});
     getVersion().then(setAppVersion).catch(() => {});
     downloadSettings().then((s) => setSavedDownloadProxy(s.proxy || "")).catch(() => {});
   }, []);
@@ -1234,22 +1232,17 @@ export default function App() {
               {environment?.ready && update?.available && <span className="sidebar-update-hint">新版本 v{update.latest}</span>}
             </div>
           </button>
-          <button
-            type="button"
-            className={`icon-button sidebar-update-btn update-button ${checkingUpdate ? "checking" : update?.available ? "available" : "idle"}`}
-            title={
-              checkingUpdate
-                ? "正在后台检测更新…"
-                : update?.available
-                  ? `发现新版本 v${update.latest}（当前 v${appVersion}），点击更新`
-                  : `检查更新（当前 v${appVersion}）`
-            }
-            disabled={checkingUpdate}
-            onClick={() => (update?.available ? setShowUpdate(true) : void manualCheckUpdate())}
-          >
-            <span className="update-glyph">{checkingUpdate ? <SpinnerIcon size={15} /> : <UpdateIcon size={16} />}</span>
-            {update?.available && <i className="update-dot" />}
-          </button>
+          {update?.available && (
+            <button
+              type="button"
+              className="icon-button sidebar-update-btn update-button available"
+              title={`发现新版本 v${update.latest}（当前 v${appVersion}），点击更新`}
+              onClick={() => setShowUpdate(true)}
+            >
+              <span className="update-glyph"><UpdateIcon size={16} /></span>
+              <i className="update-dot" />
+            </button>
+          )}
         </div>
       </aside>
 
