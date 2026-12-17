@@ -120,12 +120,9 @@ export default function EnvironmentsView(props: {
   return (
     <>
       <div className="page-heading">
-        <div>
-          <div className="eyebrow">ENVIRONMENT MANAGER</div>
-          <div className="heading-with-tip">
-            <h1>浏览器环境</h1>
-            <InfoTip text="每个环境拥有独立的设备指纹、Cookie、缓存与代理出口。点击环境名称可直接编辑，列表支持拖动排序（Ctrl+K 快速搜索）。" />
-          </div>
+        <div className="heading-with-tip">
+          <h1>浏览器环境</h1>
+          <InfoTip text="点击环境名称可编辑，拖动行可排序，Ctrl+K 快速搜索。" />
         </div>
         <div className="heading-actions">
           {runningCount > 0 && (
@@ -170,10 +167,11 @@ export default function EnvironmentsView(props: {
               </button>
             </div>
           </div>
-          <div className="toolbar-right">
-            <span className="result-count">显示 {visible.length} 项</span>
-            {canDrag && <InfoTip text="拖动表格行可调整环境排序。" />}
-          </div>
+          {(search.trim() || filter !== "all") && (
+            <div className="toolbar-right">
+              <span className="result-count">匹配 {visible.length} 项</span>
+            </div>
+          )}
         </div>
 
         {props.loading && props.identities.length === 0 ? (

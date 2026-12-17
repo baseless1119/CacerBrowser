@@ -91,46 +91,17 @@ export function IdentityFormFields({
           </select>
         </label>
         <label>
-          <FieldLabel tip={locked ? "运行中不可修改国家，请先停止浏览器。" : "语言、时区与设备指纹将自动跟随所选国家。"}>
+          <FieldLabel tip={locked ? "运行中不可修改国家，请先停止浏览器。" : "语言、时区与指纹将自动匹配所选国家。"}>
             国家 / 地区
           </FieldLabel>
           <select value={data.country} disabled={locked} onChange={(e) => onChange({ country: e.target.value })}>
             {COUNTRY_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
-        <label className="wide">
-          <FieldLabel tip="仅影响浏览器菜单与对话框显示，不改变网站识别到的语言和地区。选「跟随环境语言」时，日期与数字格式也与当地完全一致。">
-            浏览器界面语言
-          </FieldLabel>
-          <select value={data.ui_locale} onChange={(e) => onChange({ ui_locale: e.target.value })}>
-            <option value="zh-CN">中文（菜单显示中文）</option>
-            <option value="">跟随环境语言（一致性最高）</option>
-            {data.ui_locale && data.ui_locale !== "zh-CN" && (
-              <option value={data.ui_locale}>当前：{data.ui_locale}</option>
-            )}
-          </select>
-        </label>
-        <label className="wide">
-          <FieldLabel tip="允许浏览器在内存中复用已缓存资源，减少重复下载。修改后下次启动生效。">
-            内存缓存
-          </FieldLabel>
-          <div className="seg">
-            {([["on", "开启（推荐）"], ["off", "关闭"]] as const).map(([value, label]) => (
-              <button
-                type="button"
-                key={value}
-                className={(!data.memory_cache) === (value === "off") ? "seg-on" : "seg-off"}
-                onClick={() => onChange({ memory_cache: value === "on" })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </label>
       </div>
 
       <section className="edit-section form-net-section">
-        <SectionTitle tip={locked ? "浏览器运行中：名称、备注、语言、缓存和扩展开关可立即保存（下次启动生效）；网络与指纹设置需先停止浏览器。" : "代理修改在下次启动时生效，未写协议时默认按 HTTP 处理。"}>
+        <SectionTitle tip={locked ? "运行中不可修改网络方式，请先停止浏览器。" : "未写协议时默认按 HTTP 处理，支持 socks5://。"}>
           网络方式
         </SectionTitle>
         <div className="seg">
@@ -221,6 +192,41 @@ export function IdentityFormFields({
           </label>
         )}
       </section>
+
+      <details className="compact-details">
+        <summary>高级选项（界面语言与缓存）</summary>
+        <div className="grid">
+          <label className="wide">
+            <FieldLabel tip="仅影响浏览器菜单显示，不改变网站识别到的语言与地区。">
+              浏览器界面语言
+            </FieldLabel>
+            <select value={data.ui_locale} onChange={(e) => onChange({ ui_locale: e.target.value })}>
+              <option value="zh-CN">中文（菜单显示中文）</option>
+              <option value="">跟随环境语言</option>
+              {data.ui_locale && data.ui_locale !== "zh-CN" && (
+                <option value={data.ui_locale}>当前：{data.ui_locale}</option>
+              )}
+            </select>
+          </label>
+          <label className="wide">
+            <FieldLabel tip="开启后可在内存中复用资源，减少重复流量，下次启动生效。">
+              内存缓存
+            </FieldLabel>
+            <div className="seg">
+              {([["on", "开启（推荐）"], ["off", "关闭"]] as const).map(([value, label]) => (
+                <button
+                  type="button"
+                  key={value}
+                  className={(!data.memory_cache) === (value === "off") ? "seg-on" : "seg-off"}
+                  onClick={() => onChange({ memory_cache: value === "on" })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </label>
+        </div>
+      </details>
     </>
   );
 }

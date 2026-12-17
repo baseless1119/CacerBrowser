@@ -20,11 +20,20 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const MIN_RANGED_SIZE: u64 = 2 * 1024 * 1024;
-const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+const MIN_RANGED_SIZE: u64 = 1024 * 1024;
+const SMALL_CHUNK_SIZE: u64 = 1024 * 1024;
+const LARGE_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 const SLOW_FLOOR_BYTES_PER_SEC: u64 = 30 * 1024;
 const SLOW_WARMUP_SECS: u64 = 5;
 const SLOW_WINDOW_SECS: u64 = 10;
+
+fn choose_chunk_size(total_size: u64) -> u64 {
+    if total_size >= 24 * 1024 * 1024 {
+        LARGE_CHUNK_SIZE
+    } else {
+        SMALL_CHUNK_SIZE
+    }
+}
 
 static LAST_GOOD_ROUTE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -86,6 +95,8 @@ fn build_client(proxy: &str, direct: bool, user_agent: &str, connect_secs: u64, 
         .connect_timeout(Duration::from_secs(connect_secs))
         .read_timeout(Duration::from_secs(read_secs))
         .timeout(Duration::from_secs(total_secs))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(12)
         .user_agent(user_agent);
     if direct {
         builder = builder.no_proxy();
@@ -249,43 +260,83 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
         return Ok(vec![(0, supports_range)]);
     }
 
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel::<ProbeOutcome>();
     let mut handles = Vec::with_capacity(routes.len());
     for (index, route) in routes.iter().enumerate() {
         let route = route.clone();
         let ua = user_agent.to_string();
+        let tx = probe_tx.clone();
         handles.push(tauri::async_runtime::spawn(async move {
             let started = Instant::now();
-            let Ok(client) = build_client(&route.proxy, route.direct, &ua, 5, 5, 7) else {
-                return ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: 99999 };
-            };
-            match client.head(&route.url).send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status == reqwest::StatusCode::NOT_FOUND {
-                        return ProbeOutcome { index, ok: false, not_found: true, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 };
+            let outcome = match build_client(&route.proxy, route.direct, &ua, 4, 4, 5) {
+                Ok(client) => match client.head(&route.url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status == reqwest::StatusCode::NOT_FOUND {
+                            ProbeOutcome { index, ok: false, not_found: true, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 }
+                        } else if !status.is_success() {
+                            ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 }
+                        } else if expected_size > 0 && resp.content_length().is_some_and(|l| l != expected_size) {
+                            ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 }
+                        } else {
+                            let supports_range = resp.headers().get(reqwest::header::ACCEPT_RANGES)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.to_ascii_lowercase().contains("bytes"))
+                                .unwrap_or(false);
+                            ProbeOutcome { index, ok: true, not_found: false, supports_range, latency_ms: started.elapsed().as_millis() as u64 }
+                        }
                     }
-                    if !status.is_success() {
-                        return ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 };
-                    }
-                    if expected_size > 0 && resp.content_length().is_some_and(|l| l != expected_size) {
-                        return ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 };
-                    }
-                    let supports_range = resp.headers().get(reqwest::header::ACCEPT_RANGES)
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.to_ascii_lowercase().contains("bytes"))
-                        .unwrap_or(false);
-                    ProbeOutcome { index, ok: true, not_found: false, supports_range, latency_ms: started.elapsed().as_millis() as u64 }
-                }
+                    Err(_) => ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: 99999 },
+                },
                 Err(_) => ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: 99999 },
-            }
+            };
+            let _ = tx.send(outcome);
         }));
     }
+    drop(probe_tx);
 
-    let mut outcomes = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(o) = h.await {
-            outcomes.push(o);
+    // Early-return race: never stall 5–7s waiting for dead mirrors once fast
+    // Range-capable route(s) have already answered.
+    let last_good = LAST_GOOD_ROUTE.lock().unwrap().clone();
+    let total_probes = handles.len();
+    let mut outcomes = Vec::with_capacity(total_probes);
+    let mut first_ok_at: Option<Instant> = None;
+    let race_started = Instant::now();
+    loop {
+        if outcomes.len() >= total_probes || race_started.elapsed() >= Duration::from_secs(6) {
+            break;
         }
+        let wait = if let Some(t) = first_ok_at {
+            let grace = Duration::from_millis(450);
+            if t.elapsed() >= grace { break; }
+            grace - t.elapsed()
+        } else {
+            Duration::from_millis(80)
+        };
+        match probe_rx.recv_timeout(wait) {
+            Ok(o) => {
+                let is_priority_winner = o.ok
+                    && (routes[o.index].explicit_proxy
+                        || last_good.as_deref() == Some(routes[o.index].key.as_str()));
+                if o.ok && first_ok_at.is_none() {
+                    first_ok_at = Some(Instant::now());
+                }
+                outcomes.push(o);
+                let fast_ranged = outcomes.iter().filter(|x| x.ok && x.supports_range).count();
+                if is_priority_winner || fast_ranged >= 3 {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if first_ok_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(450)) {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    for h in handles {
+        h.abort();
     }
 
     let origin_404 = outcomes.iter().any(|o| o.not_found && routes[o.index].is_origin);
@@ -295,7 +346,6 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
         return Err("HTTP 404 Not Found".into());
     }
 
-    let last_good = LAST_GOOD_ROUTE.lock().unwrap().clone();
     Ok(rank_probed_routes(routes, &outcomes, last_good.as_deref()))
 }
 
@@ -303,17 +353,27 @@ async fn download_ranged(
     task: &'static TaskControl,
     partial: PathBuf,
     meta: PathBuf,
-    route: Route,
+    route_pool: Vec<Route>,
     expected_size: u64,
     expected_sha: String,
     label: String,
     user_agent: String,
     cancel_msg: String,
 ) -> Result<(), String> {
-    let client = build_client(&route.proxy, route.direct, &user_agent, 8, 20, 7200)?;
-    let chunks = plan_chunks(expected_size, CHUNK_SIZE);
+    let mut clients = Vec::with_capacity(route_pool.len());
+    for r in &route_pool {
+        if let Ok(c) = build_client(&r.proxy, r.direct, &user_agent, 8, 20, 7200) {
+            clients.push((c, r.url.clone()));
+        }
+    }
+    if clients.is_empty() {
+        return Err("无法初始化下载客户端".into());
+    }
+    let clients = Arc::new(clients);
+    let chunk_size = choose_chunk_size(expected_size);
+    let chunks = plan_chunks(expected_size, chunk_size);
     let total_chunks = chunks.len();
-    let done_set = load_resume_done(&partial, &meta, expected_size, &expected_sha, CHUNK_SIZE, total_chunks);
+    let done_set = load_resume_done(&partial, &meta, expected_size, &expected_sha, chunk_size, total_chunks);
 
     let file = if !done_set.is_empty() {
         OpenOptions::new().read(true).write(true).open(&partial).map_err(|e| e.to_string())?
@@ -337,7 +397,14 @@ async fn download_ranged(
         return Ok(());
     }
 
-    let worker_count = (if expected_size >= 20 * 1024 * 1024 { 6 } else { 4 }).min(pending.len()).max(1);
+    let target_workers = if expected_size >= 10 * 1024 * 1024 {
+        8
+    } else if expected_size >= 4 * 1024 * 1024 {
+        6
+    } else {
+        4
+    };
+    let worker_count = target_workers.min(pending.len()).max(1);
     let queue = Arc::new(pending);
     let next_idx = Arc::new(AtomicUsize::new(0));
     let downloaded = Arc::new(AtomicU64::new(resumed_bytes));
@@ -391,9 +458,8 @@ async fn download_ranged(
     });
 
     let mut workers = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let client = client.clone();
-        let url = route.url.clone();
+    for worker_id in 0..worker_count {
+        let clients = clients.clone();
         let queue = queue.clone();
         let next_idx = next_idx.clone();
         let file = file.clone();
@@ -421,12 +487,14 @@ async fn download_ranged(
 
                 let mut attempt_ok = false;
                 let mut last_err = String::new();
-                for retry in 0..2 {
+                let max_retries = (clients.len() + 1).min(3);
+                for retry in 0..max_retries {
                     if abort_flag.load(Ordering::Relaxed) || task.is_cancelled() {
                         return;
                     }
+                    let (client, url) = &clients[(worker_id + retry) % clients.len()];
                     let res = async {
-                        let resp = client.get(&url).header(reqwest::header::RANGE, &range_header).send().await
+                        let resp = client.get(url).header(reqwest::header::RANGE, &range_header).send().await
                             .map_err(|e| format!("分片请求失败：{e}"))?;
                         if resp.status() == reqwest::StatusCode::NOT_FOUND {
                             return Err("HTTP 404 Not Found（资源不存在）".into());
@@ -463,13 +531,13 @@ async fn download_ranged(
                         Ok(()) => {
                             let mut guard = done_guard.lock().unwrap();
                             guard.insert(chunk_idx);
-                            save_resume_done(&meta, expected_size, &expected_sha, CHUNK_SIZE, &guard);
+                            save_resume_done(&meta, expected_size, &expected_sha, chunk_size, &guard);
                             attempt_ok = true;
                             break;
                         }
                         Err(err) => {
                             last_err = err;
-                            if last_err.starts_with("HTTP 404") || last_err.contains("不支持分片") || retry == 1 {
+                            if last_err.starts_with("HTTP 404") || (clients.len() == 1 && last_err.contains("不支持分片")) || retry + 1 >= max_retries {
                                 break;
                             }
                         }
@@ -600,18 +668,33 @@ pub fn fetch(task: &'static TaskControl, spec: &FetchSpec<'_>, routes: Vec<Route
             let mut last_error = String::new();
             let mut not_found_count = 0usize;
 
+            // Collect top fast Range-capable mirrors for multi-mirror chunk striping
+            // (when not pinned to a single explicit user proxy).
+            let ranged_mirrors: Vec<Route> = ordered
+                .iter()
+                .filter(|&&(idx, sr)| sr && !routes[idx].explicit_proxy)
+                .take(3)
+                .map(|&(idx, _)| routes[idx].clone())
+                .collect();
+
             for (pos, (route_idx, supports_range)) in ordered.into_iter().enumerate() {
                 task.cancelled(&cancel_msg)?;
                 let route = routes[route_idx].clone();
-                let route_label = format!("{label} · 线路 {}/{total_routes}（{}）", pos + 1, route.label);
                 let use_ranged = supports_range && expected_size >= MIN_RANGED_SIZE;
+                let use_multi_mirror = pos == 0 && use_ranged && !route.explicit_proxy && ranged_mirrors.len() >= 2;
+                let route_pool = if use_multi_mirror { ranged_mirrors.clone() } else { vec![route.clone()] };
+                let route_label = if use_multi_mirror {
+                    format!("{label} · {} 镜像联合加速", route_pool.len())
+                } else {
+                    format!("{label} · 线路 {}/{total_routes}（{}）", pos + 1, route.label)
+                };
 
                 let step_result = if use_ranged {
                     match download_ranged(
                         task,
                         partial_owned.clone(),
                         meta_owned.clone(),
-                        route.clone(),
+                        route_pool,
                         expected_size,
                         expected_sha.clone(),
                         route_label.clone(),

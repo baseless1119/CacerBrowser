@@ -1354,34 +1354,33 @@ export default function App() {
           {view === "overview" && (
             <>
               <div className="page-heading">
-                <div><div className="eyebrow">DASHBOARD</div><h1>总览</h1></div>
+                <h1>总览</h1>
                 <button className="primary large" onClick={openCreate}><PlusIcon size={15} />新建环境</button>
               </div>
               <section className="stats">
                 <button type="button" className="stat-card clickable" onClick={() => setView("environments")}><span className="stat-icon purple"><LayersIcon size={18} /></span><div><span>全部环境</span><strong>{identities.length}</strong></div></button>
                 <button type="button" className="stat-card clickable" onClick={() => setView("environments")}><span className="stat-icon green"><ActivityIcon size={18} /></span><div><span>正在运行</span><strong>{runningList.length}</strong></div></button>
-                <button type="button" className="stat-card clickable" onClick={() => setView("proxy")}><span className="stat-icon blue"><NetworkIcon size={18} /></span><div><span>已配置代理</span><strong>{proxyEnvs.length}</strong></div></button>
-                <button type="button" className="stat-card clickable" onClick={() => openSettings("runtime")}><span className="stat-icon orange"><CheckShieldIcon size={18} /></span><div><span>服务状态</span><strong className="status-text">{environment?.ready ? "正常" : "待检查"}</strong></div></button>
+                <button type="button" className="stat-card clickable" onClick={() => setView("proxy")}><span className="stat-icon blue"><NetworkIcon size={18} /></span><div><span>代理环境</span><strong>{proxyEnvs.length}</strong></div></button>
+                <button type="button" className="stat-card clickable" onClick={() => openSettings("runtime")}><span className="stat-icon orange"><CheckShieldIcon size={18} /></span><div><span>运行状态</span><strong className="status-text">{environment?.ready ? "正常" : "待配置"}</strong></div></button>
               </section>
               <section className="panel panel-pad">
                 <div className="section-title-row block-title-row">
-                  <h3 className="block-title">正在运行的浏览器</h3>
+                  <h3 className="block-title">正在运行</h3>
                   {runningList.length > 0 && (
                     <PendingButton className="secondary danger-text compact-btn" onClick={stopAll} disabled={busy.size > 0} busy={busy.has("stop-all")} idle="全部停止" pending="停止中…" />
                   )}
                 </div>
                 {runningList.length === 0
-                  ? <div className="empty-mini">当前没有运行中的浏览器环境。</div>
-                  : <div className="sub-list">{runningList.map((it) => <div className="sub-row" key={it.id}><div className="sub-info"><strong>{it.name || it.id}</strong><span>{it.network_mode === "direct" ? "直连" : it.proxy_node ?? it.proxy_server ?? "代理"}</span></div><span className={`status ${it.status === "starting" ? "starting" : "online"}`}><i />{it.status === "starting" ? "启动中" : "运行中"}</span></div>)}</div>}
+                  ? <div className="empty-mini compact-empty">暂无运行中的浏览器</div>
+                  : <div className="sub-list">{runningList.map((it) => <div className="sub-row" key={it.id}><div className="sub-info"><strong>{it.name || it.id}</strong><span>{it.network_mode === "direct" ? "直连" : it.proxy_node ?? it.proxy_server ?? "代理"}</span></div><span className={`status ${it.status === "starting" ? "starting" : "online"}`}><i />{it.status === "starting" ? "启动中" : "运行中"}</span><button className="action stop-action" disabled={busy.has(`stop-${it.id}`)} onClick={() => withBusy(`stop-${it.id}`, () => stopIdentity(it.id), "停止失败")}>停止</button></div>)}</div>}
               </section>
               <section className="panel panel-pad">
-                <h3 className="block-title">快速操作</h3>
+                <h3 className="block-title">快捷入口</h3>
                 <div className="settings-actions">
                   <button className="secondary" onClick={openCreate}>新建环境</button>
-                  <PendingButton className="secondary" onClick={importIdentityFile} disabled={busy.size > 0} busy={busy.has("import-file")} idle="导入身份 (.sfx)" pending="导入中…" />
-                  <button className="secondary" onClick={() => openSettings("data")}>数据备份与迁移</button>
+                  <PendingButton className="secondary" onClick={importIdentityFile} disabled={busy.size > 0} busy={busy.has("import-file")} idle="导入身份" pending="导入中…" />
+                  <button className="secondary" onClick={() => openSettings("data")}>备份与迁移</button>
                   <button className="secondary" onClick={() => setView("proxy")}>代理订阅</button>
-                  <button className="secondary" onClick={() => setView("history")}>启动记录</button>
                 </div>
               </section>
             </>
@@ -1390,34 +1389,30 @@ export default function App() {
           {view === "fonts" && (
             <>
               <div className="page-heading">
-                <div>
-                  <div className="eyebrow">FONT LIBRARY</div>
-                  <div className="heading-with-tip"><h1>字体库</h1><InfoTip text="按环境所需字形分包下载，已缓存字体在所有环境中共享。选择具体环境时还会核对界面语言和系统指纹所需字形，英语环境也可能用到中日韩字体。" /></div>
-                </div>
+                <div className="heading-with-tip"><h1>字体库</h1><InfoTip text="首次启动对应地区环境时会自动按需下载字体，已缓存字体全局共享。" /></div>
                 <div className="heading-actions">
-                  <button className="secondary" onClick={() => void importOfflineFontZip()} disabled={runtimeBusy}>导入本地离线包</button>
-                  <button className="secondary" onClick={() => void openRuntimeDownloadsDir().catch((e) => dialogs.showError(e))}>打开缓存目录</button>
-                  <button className="secondary" onClick={loadFontPlan} disabled={runtimeBusy || fontLoading}>刷新索引</button>
+                  <button className="secondary" onClick={() => void importOfflineFontZip()} disabled={runtimeBusy}>导入离线包</button>
+                  <button className="secondary" onClick={loadFontPlan} disabled={runtimeBusy || fontLoading}>刷新</button>
                 </div>
               </div>
               <section className="panel font-panel">
                 <div className="grid">
-                  <label><span>按环境检查</span><select value={fontIdentity} disabled={runtimeBusy} onChange={(e) => { setFontPlan(null); setFontIdentity(e.target.value); setFontCountry(""); }}><option value="__all__">全部环境汇总</option><option value="">仅公共基础字体</option>{identities.map((it) => <option key={it.id} value={it.id}>{it.name || it.id} · {it.country} · {OS_LABELS[it.os] ?? it.os}</option>)}</select></label>
-                  <label><span>按国家 / 地区预下载</span><select value={fontCountry} disabled={runtimeBusy} onChange={(e) => { setFontPlan(null); setFontCountry(e.target.value); setFontIdentity(""); }}>{COUNTRY_OPTIONS.map(([value, label]) => <option key={value} value={value}>{value ? label : "仅公共字体"}</option>)}</select></label>
+                  <label><span>检查范围</span><select value={fontIdentity} disabled={runtimeBusy} onChange={(e) => { setFontPlan(null); setFontIdentity(e.target.value); setFontCountry(""); }}><option value="__all__">全部环境汇总</option><option value="">仅公共基础字体</option>{identities.map((it) => <option key={it.id} value={it.id}>{it.name || it.id} · {it.country}</option>)}</select></label>
+                  <label><span>按地区预下载</span><select value={fontCountry} disabled={runtimeBusy} onChange={(e) => { setFontPlan(null); setFontCountry(e.target.value); setFontIdentity(""); }}>{COUNTRY_OPTIONS.map(([value, label]) => <option key={value} value={value}>{value ? label : "仅公共字体"}</option>)}</select></label>
                 </div>
-                {fontLoading && <div className="form-progress">正在读取环境的字体需求…</div>}
+                {fontLoading && <div className="form-progress">正在检查字体状态…</div>}
                 {fontPlan?.development && <div className="empty-mini compact-empty">当前开发环境直接使用本地引擎字体。</div>}
                 {fontPlan && !fontPlan.development && <>
-                  <div className="font-summary"><strong>{fontPlan.packs.filter((pack) => pack.cached).length} / {fontPlan.packs.length} 个包已缓存</strong><span>当前缺少 {fontPlan.packs.filter((pack) => pack.required && !pack.cached).length} 个所需包 · 需下载 {formatSize(fontPlan.missing_size)}</span></div>
+                  <div className="font-summary"><strong>已安装 {fontPlan.packs.filter((pack) => pack.cached).length} / {fontPlan.packs.length}</strong><span>{fontPlan.ready ? "当前所需字体已全部就绪" : `还需下载 ${formatSize(fontPlan.missing_size)}`}</span></div>
                   <div className="settings-actions">
-                    <button className="primary" disabled={runtimeBusy || fontLoading || fontPlan.ready} onClick={() => setupRuntime("fonts", fontPlan.packs.filter((pack) => pack.required).map((pack) => pack.id))}>下载当前所需</button>
+                    <button className="primary" disabled={runtimeBusy || fontLoading || fontPlan.ready} onClick={() => setupRuntime("fonts", fontPlan.packs.filter((pack) => pack.required).map((pack) => pack.id))}>下载所需字体</button>
                     <button className="secondary" disabled={runtimeBusy || fontLoading || !selectedFonts.length} onClick={() => setupRuntime("fonts", selectedFonts)}>下载勾选项</button>
                     <button className="secondary" disabled={runtimeBusy || fontLoading || fontPlan.packs.every((pack) => pack.cached)} onClick={() => setupRuntime("fonts", fontPlan.packs.map((pack) => pack.id))}>全部下载（{formatSize(fontPlan.packs.filter((pack) => !pack.cached).reduce((sum, pack) => sum + pack.size, 0))}）</button>
                   </div>
                   <div className="sub-list">{fontPlan.packs.map((pack) => <label className="sub-row font-row" key={pack.id}>
                     <input type="checkbox" checked={selectedFonts.includes(pack.id)} disabled={pack.cached || runtimeBusy || fontLoading} onChange={(e) => setSelectedFonts(e.target.checked ? [...selectedFonts, pack.id] : selectedFonts.filter((id) => id !== pack.id))} />
-                    <div className="sub-info"><strong>{pack.name}</strong><span>{pack.count ? `${pack.count} 个文件 · ` : ""}{formatSize(pack.size)} 下载 · {formatSize(pack.unpacked_size)} 解压</span></div>
-                    <span className={pack.cached ? "font-cached" : "font-missing"}>{pack.cached ? "已缓存" : pack.required ? "当前需要" : "可选"}</span>
+                    <div className="sub-info"><strong>{pack.name}</strong><span>{formatSize(pack.size)}</span></div>
+                    <span className={pack.cached ? "font-cached" : "font-missing"}>{pack.cached ? "已安装" : pack.required ? "待下载" : "可选"}</span>
                   </label>)}</div>
                 </>}
               </section>
@@ -1426,39 +1421,47 @@ export default function App() {
 
           {view === "proxy" && (
             <>
-              <div className="page-heading"><div><div className="eyebrow">PROXY MANAGER</div><h1>代理管理</h1></div></div>
-              <section className="panel panel-pad">
-                <SectionTitle tip="订阅节点依赖 mihomo 内核。可将 mihomo.exe 放入软件目录的 tools 文件夹，或手动选择路径；Clash Verge 自带的 mihomo 也会自动识别。">
-                  代理内核（mihomo）
-                </SectionTitle>
-                <div className="proxy-core">
-                  <span className={`proxy-dot ${proxyCore?.found ? "ok" : "warn"}`} />
-                  <span>{proxyCore === null ? "正在检测…" : proxyCore.found ? <>已检测到 <code>{proxyCore.path}</code></> : "未检测到 mihomo 内核"}</span>
+              <div className="page-heading">
+                <h1>代理管理</h1>
+                <div className="heading-actions">
+                  <button className="secondary" onClick={() => importBy("file")} disabled={!!subBusy}>导入文件</button>
+                  <button className="secondary" onClick={scanClash} disabled={!!subBusy}>扫描 Clash</button>
+                  <button className="primary" onClick={() => importBy("url")} disabled={!!subBusy}>＋ 订阅链接</button>
                 </div>
-                <div className="settings-actions">
-                  <button className="secondary" onClick={loadProxy} disabled={!!subBusy}>重新检测</button>
-                  <button className="secondary" onClick={pickCore} disabled={!!subBusy}>选择内核文件</button>
+              </div>
+              {proxyCore?.found ? (
+                <div className="proxy-core-bar" title={proxyCore.path ?? undefined}>
+                  <span className="proxy-dot ok" />
+                  <span>代理内核（mihomo）已就绪</span>
+                  <button className="inline-link-btn" onClick={pickCore} disabled={!!subBusy}>更换内核</button>
                 </div>
-                {subBusy && <div className="form-progress">{subBusy}</div>}
-              </section>
+              ) : (
+                <section className="panel panel-pad">
+                  <SectionTitle tip="使用订阅节点需要 mihomo 内核。Clash Verge 自带内核会自动识别，也可手动指定 mihomo.exe。">
+                    代理内核（mihomo）
+                  </SectionTitle>
+                  <div className="proxy-core">
+                    <span className="proxy-dot warn" />
+                    <span>{proxyCore === null ? "正在检测内核…" : "未检测到 mihomo 内核（手动 HTTP/SOCKS 代理不受影响）"}</span>
+                  </div>
+                  <div className="settings-actions">
+                    <button className="secondary" onClick={loadProxy} disabled={!!subBusy}>重新检测</button>
+                    <button className="primary" onClick={pickCore} disabled={!!subBusy}>选择 mihomo.exe</button>
+                  </div>
+                </section>
+              )}
+              {subBusy && <div className="form-progress" style={{ marginBottom: 14 }}>{subBusy}</div>}
               <section className="panel panel-pad">
-                <SectionTitle tip="支持导入本地 Clash YAML 配置、订阅链接，或直接扫描本机 Clash 客户端中的配置。">
-                  代理订阅
-                </SectionTitle>
+                <h3 className="block-title">代理订阅</h3>
                 {proxySourceList.length === 0
-                  ? <div className="empty-mini compact-empty">暂无订阅</div>
-                  : <div className="sub-list">{proxySourceList.map((s) => <div className="sub-row" key={s.name}><div className="sub-info"><strong>{s.label}</strong><span>{s.nodes} 个节点 · {s.updated_at}</span></div><div className="row-actions">{s.url && <button className="secondary" onClick={() => void refreshSource(s)} disabled={!!subBusy}>更新订阅</button>}<button className="secondary" onClick={() => renameSource(s)} disabled={!!subBusy}>备注</button><button className="more-action danger-text" onClick={() => removeSource(s)} disabled={!!subBusy}>删除</button></div></div>)}</div>}
-                <div className="settings-actions">
-                  <button className="secondary" onClick={() => importBy("file")} disabled={!!subBusy}>导入本地文件</button>
-                  <button className="secondary" onClick={() => importBy("url")} disabled={!!subBusy}>订阅链接</button>
-                  <button className="secondary" onClick={scanClash} disabled={!!subBusy}>扫描 Clash 配置</button>
-                </div>
+                  ? <div className="empty-mini compact-empty">暂无订阅，可点击右上角导入订阅链接或扫描本机 Clash</div>
+                  : <div className="sub-list">{proxySourceList.map((s) => <div className="sub-row" key={s.name}><div className="sub-info"><strong>{s.label}</strong><span>{s.nodes} 个节点 · {s.updated_at}</span></div><div className="row-actions">{s.url && <button className="secondary" onClick={() => void refreshSource(s)} disabled={!!subBusy}>更新</button>}<button className="secondary" onClick={() => renameSource(s)} disabled={!!subBusy}>备注</button><button className="more-action danger-text" onClick={() => removeSource(s)} disabled={!!subBusy}>删除</button></div></div>)}</div>}
               </section>
               <section className="panel panel-pad">
-                <h3 className="block-title">环境代理分配</h3>
+                <h3 className="block-title">已分配代理的环境</h3>
                 {proxyEnvs.length === 0
-                  ? <div className="empty-mini">暂无使用代理的环境。</div>
-                  : <div className="sub-list">{proxyEnvs.map((it) => <div className="sub-row" key={it.id}><div className="sub-info"><strong>{it.name || it.id}</strong><span>{it.proxy_node ?? it.proxy_server ?? "代理"}{it.proxy_source ? ` · ${it.proxy_source}` : ""}</span></div><span className={`status ${it.running ? "online" : "offline"}`}><i />{it.running ? "运行中" : "已停止"}</span></div>)}</div>}
+                  ? <div className="empty-mini compact-empty">暂无使用代理的环境</div>
+                  : <div className="sub-list">{proxyEnvs.map((it) => <div className="sub-row" key={it.id}><div className="sub-info"><strong>{it.name || it.id}</strong><span>{it.proxy_node ?? it.proxy_server ?? "代理"}</span></div><span className={`status ${it.running ? "online" : "offline"}`}><i />{it.running ? "运行中" : "已停止"}</span></div>)}</div>}
               </section>
             </>
           )}
@@ -1466,40 +1469,33 @@ export default function App() {
           {view === "extensions" && (
             <>
               <div className="page-heading">
-                <div>
-                  <div className="eyebrow">EXTENSION CENTER</div>
-                  <div className="heading-with-tip"><h1>扩展中心</h1><InfoTip text="从 Firefox 官方商店（addons.mozilla.org）安装或本地导入扩展。安装后所有环境默认启用，可在单个环境的编辑窗口中按需关闭；Chrome / Edge 商店插件不兼容。" /></div>
-                </div>
+                <div className="heading-with-tip"><h1>扩展中心</h1><InfoTip text="支持 Firefox 官方商店搜索或本地 XPI/ZIP 导入，安装后可在单个环境编辑页按需开关。" /></div>
                 <div className="heading-actions">
                   <PendingButton className="secondary" onClick={() => importExtension("file")} disabled={!!extBusy} busy={extBusy === "import"} idle="导入 XPI / ZIP" pending="导入中…" />
-                  <button className="secondary" onClick={() => importExtension("dir")} disabled={!!extBusy}>导入扩展目录</button>
+                  <button className="secondary" onClick={() => importExtension("dir")} disabled={!!extBusy}>导入目录</button>
                 </div>
               </div>
               <section className="panel panel-pad">
-                <h3 className="block-title">搜索 Firefox 扩展</h3>
                 <div className="ext-search">
-                  <input value={extQuery} onChange={(e) => setExtQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") searchExtensions(); }} placeholder="例如：ublock、沉浸式翻译、LastPass…" />
+                  <input value={extQuery} onChange={(e) => setExtQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") searchExtensions(); }} placeholder="搜索 Firefox 扩展（如 ublock、沉浸式翻译…）" />
                   <PendingButton className="primary" onClick={searchExtensions} disabled={!!extBusy || !extQuery.trim()} busy={extBusy === "search"} idle="搜索" pending="搜索中…" />
                 </div>
                 {extSearched && (extResults.length === 0
-                  ? <div className="empty-mini">没有找到匹配的扩展。</div>
-                  : <div className="ext-grid">{extResults.map((item) => <div className="ext-card" key={item.slug}>
+                  ? <div className="empty-mini compact-empty">未找到匹配的扩展</div>
+                  : <div className="ext-grid" style={{ marginTop: 12 }}>{extResults.map((item) => <div className="ext-card" key={item.slug}>
                     {item.icon ? <img className="ext-icon" src={item.icon} alt="" /> : <span className="ext-icon ext-fallback">{item.name.slice(0, 1)}</span>}
                     <div className="ext-body">
                       <strong className="ext-name">{item.name}</strong>
                       <span className="ext-summary">{item.summary || "暂无简介"}</span>
-                      <span className="ext-meta">v{item.version}{item.rating ? ` · ${item.rating} 分` : ""}{item.users ? ` · ${formatUsers(item.users)} 用户` : ""}</span>
+                      <span className="ext-meta">v{item.version}{item.rating ? ` · ${item.rating} 分` : ""}{item.users ? ` · ${formatUsers(item.users)}` : ""}</span>
                     </div>
                     <div className="ext-foot">{item.installed ? <span className="ext-badge">已安装</span> : <PendingButton className="primary" disabled={!!extBusy} onClick={() => installExtension(item.slug)} busy={extBusy === `install-${item.slug}`} idle="安装" pending="安装中…" />}</div>
                   </div>)}</div>)}
               </section>
               <section className="panel panel-pad">
-                <div className="section-title-row block-title-row">
-                  <h3 className="block-title">已安装扩展</h3>
-                  <InfoTip text="默认在所有环境启用。可在「浏览器环境 → 编辑 → 浏览器扩展」单独开关，下次启动生效，不影响环境指纹。" />
-                </div>
+                <h3 className="block-title">已安装扩展</h3>
                 {extItems.length === 0
-                  ? <div className="empty-mini">还没有安装扩展。</div>
+                  ? <div className="empty-mini compact-empty">暂无已安装扩展</div>
                   : <div className="ext-grid">{extItems.map((item) => <div className="ext-card" key={item.slug}>
                     {item.icon ? <img className="ext-icon" src={item.icon} alt="" /> : <span className="ext-icon ext-fallback">{item.name.slice(0, 1)}</span>}
                     <div className="ext-body">
@@ -1526,13 +1522,13 @@ export default function App() {
           {view === "history" && (
             <>
               <div className="page-heading">
-                <div><div className="eyebrow">LAUNCH LOG</div><h1>启动记录</h1></div>
+                <h1>启动记录</h1>
                 <button className="secondary" onClick={loadHistory}>刷新</button>
               </div>
               <section className="panel">
                 {history.length === 0
-                  ? <div className="empty"><div className="empty-mark"><ClockIcon size={28} /></div><h3>暂无启动记录</h3><p>启动任意环境后，这里会显示时间、网络方式与事件。</p></div>
-                  : <div className="table-wrap"><table><thead><tr><th>时间</th><th>环境</th><th>事件</th><th>网络</th></tr></thead><tbody>{history.map((item, index) => <tr key={`${item.at}-${item.id}-${index}`}><td>{item.at}</td><td><div className="profile-cell"><div><strong>{item.name || item.id}</strong><span>{item.id}</span></div></div></td><td><span className={`status ${item.event === "launch" ? "online" : "offline"}`}><i />{EVENT_LABEL[item.event] ?? item.event}</span></td><td>{item.network ?? "—"}</td></tr>)}</tbody></table></div>}
+                  ? <div className="empty"><div className="empty-mark"><ClockIcon size={28} /></div><h3>暂无启动记录</h3><p>启动环境后会在这里记录时间与网络出口。</p></div>
+                  : <div className="table-wrap"><table><thead><tr><th>时间</th><th>环境</th><th>事件</th><th>网络</th></tr></thead><tbody>{history.map((item, index) => <tr key={`${item.at}-${item.id}-${index}`}><td>{item.at}</td><td><strong>{item.name || item.id}</strong></td><td><span className={`status ${item.event === "launch" ? "online" : "offline"}`}><i />{EVENT_LABEL[item.event] ?? item.event}</span></td><td>{item.network ?? "—"}</td></tr>)}</tbody></table></div>}
               </section>
             </>
           )}

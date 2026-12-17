@@ -14,14 +14,11 @@ export default function DownloadsView({ items, onRefresh, onClear, onOpen, onRev
   return (
     <>
       <div className="page-heading">
-        <div>
-          <div className="eyebrow">DOWNLOADS</div>
-          <h1>下载记录</h1>
-        </div>
+        <h1>下载记录</h1>
         <div className="row-actions">
           <button className="secondary" onClick={onRefresh}>刷新</button>
           {items.length > 0 && (
-            <button className="secondary danger" onClick={onClear}>清空记录</button>
+            <button className="secondary danger-text" onClick={onClear}>清空</button>
           )}
         </div>
       </div>

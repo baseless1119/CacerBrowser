@@ -77,10 +77,7 @@ export default function SettingsView(props: {
   return (
     <>
       <div className="page-heading">
-        <div>
-          <div className="eyebrow">PREFERENCES</div>
-          <h1>设置</h1>
-        </div>
+        <h1>设置</h1>
         <div className="settings-tabs" role="tablist">
           {([
             ["data", "数据与迁移"],
@@ -106,19 +103,18 @@ export default function SettingsView(props: {
       {props.tab === "data" && (
         <>
           <section className="panel panel-pad">
-            <SectionTitle tip="环境配置、身份包、订阅与代理配置都保存在同一个数据目录，迁移时可整目录复制或使用下方备份功能。">
+            <SectionTitle tip="所有环境、订阅与设置均保存在此目录，可直接整目录备份或迁移。">
               数据目录
             </SectionTitle>
-            <div className="data-line"><code>{props.dataInfo?.dir ?? "正在读取…"}</code></div>
-            <div className="settings-actions">
-              <button className="secondary" onClick={props.onOpenDataDir}>打开文件夹</button>
-              <button className="secondary" onClick={props.onRefreshData}>刷新</button>
+            <div className="path-picker-row">
+              <div className="data-line" style={{ flex: 1, minWidth: 0 }}><code>{props.dataInfo?.dir ?? "正在读取…"}</code></div>
+              <button className="secondary" onClick={props.onOpenDataDir}>打开目录</button>
             </div>
           </section>
 
           <section className="panel panel-pad">
-            <SectionTitle tip={"导出全部数据（.zip）：整机全量备份，含所有环境、账号密码、订阅、扩展与设置，导入时覆盖同名文件。\n导入/导出身份包（.sfx）：针对单个环境（含其指纹、Cookie 与密码），导入时新增环境不覆盖已有数据，适合单环境迁移或分享。"}>
-              导入与导出
+            <SectionTitle tip={"全量备份 (.zip)：打包全部环境、订阅与设置。\n身份包 (.sfx)：单环境导入导出，不覆盖已有环境。"}>
+              备份与迁移
             </SectionTitle>
             <div className="settings-actions">
               <PendingButton className="primary" onClick={props.onExportAll} disabled={props.busy.size > 0} busy={props.busy.has("export-all")} idle="导出全部数据 (.zip)" pending="导出中…" />
@@ -156,8 +152,8 @@ export default function SettingsView(props: {
 
       {props.tab === "runtime" && (
         <section className="panel panel-pad">
-          <SectionTitle tip="优先复用本机已有 Python 创建独立虚拟环境并自动通过国内镜像或代理安装依赖，避免下载完整 Python 包；未检测到时可选择本地目录或按指引安装。">
-            运行环境检查
+          <SectionTitle tip="优先复用本机 Python，未安装时自动下载独立运行时。">
+            运行环境
           </SectionTitle>
           {props.environment && (
             <EnvChecks
