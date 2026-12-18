@@ -180,25 +180,48 @@ def _decode_text(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _sanitize_yaml_tabs(text: str) -> str:
+    """Match Go yaml.v3 (mihomo / Clash Verge) tolerance for stray TAB characters."""
+    cleaned = re.sub(r"[ \t]+$", "", text, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\t+", lambda m: "  " * len(m.group(0)), cleaned, flags=re.MULTILINE)
+    return cleaned
+
+
+def _load_yaml_tolerant(yaml_mod, text: str):
+    """Try strict safe_load first, then retry with TAB sanitization."""
+    last_err = None
+    for candidate in (text, _sanitize_yaml_tabs(text), _sanitize_yaml_tabs(text).replace("\t", "  ")):
+        try:
+            return yaml_mod.safe_load(candidate), None
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+    return None, last_err
+
+
 def parse_config_text(text: str) -> Dict[str, Any]:
-    """Parse a Clash profile; tolerates base64-wrapped subscriptions."""
+    """Parse a Clash profile; tolerates stray TABs and base64-wrapped subscriptions."""
     yaml = _yaml()
     source = text.strip()
     if not source:
         raise ValueError("配置内容为空")
-    config = None
-    try:
-        config = yaml.safe_load(source)
-    except Exception:
-        config = None
+    config, yaml_err = _load_yaml_tolerant(yaml, source)
     if not isinstance(config, dict) or not isinstance(config.get("proxies"), list):
         # Many subscription endpoints return base64(YAML) instead of YAML.
         try:
             decoded = base64.b64decode(re.sub(r"\s+", "", source), validate=True)
-            config = yaml.safe_load(_decode_text(decoded))
+            decoded_cfg, _ = _load_yaml_tolerant(yaml, _decode_text(decoded))
+            if isinstance(decoded_cfg, dict):
+                config = decoded_cfg
+                yaml_err = None
         except Exception:  # noqa: BLE001 -- not a base64 subscription either
-            config = None
+            pass
     if not isinstance(config, dict):
+        if yaml_err is not None:
+            mark = getattr(yaml_err, "problem_mark", None)
+            if mark is not None:
+                raise ValueError(
+                    f"无法解析该配置（第 {mark.line + 1} 行语法错误：{getattr(yaml_err, 'problem', yaml_err)}）"
+                )
         raise ValueError("无法解析该配置：不是有效的 Clash YAML")
     proxies = config.get("proxies")
     if not isinstance(proxies, list) or not proxies:
