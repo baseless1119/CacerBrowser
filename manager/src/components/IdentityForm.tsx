@@ -30,8 +30,10 @@ export function IdentityFormFields({
   onNetChoice,
   onSelectSource,
   onImportSubscription,
+  onScanLocalProxy,
   onOpenProxySettings,
   onTestProxy,
+  systemProxyServer,
 }: {
   data: IdentityFormData;
   netChoice: NetChoice;
@@ -43,8 +45,10 @@ export function IdentityFormFields({
   onNetChoice: (choice: NetChoice) => void;
   onSelectSource: (source: string) => void;
   onImportSubscription?: () => void;
+  onScanLocalProxy?: () => void;
   onOpenProxySettings?: () => void;
   onTestProxy?: (proxy: string) => Promise<{ ok: boolean; text: string }>;
+  systemProxyServer?: string;
 }) {
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyResult, setProxyResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -129,36 +133,66 @@ export function IdentityFormFields({
                 )}
               </div>
             )}
-            <label className="wide">
-              <div className="sub-label-bar">
-                <FieldLabel tip="选择已导入的 Clash 代理订阅。">代理订阅</FieldLabel>
-                {sources.length === 0 && onImportSubscription && !locked && (
-                  <button type="button" className="inline-link-btn" onClick={onImportSubscription}>
-                    ＋ 立即导入订阅
-                  </button>
-                )}
+            {sources.length === 0 && !locked && (onScanLocalProxy || onImportSubscription) ? (
+              <div className="wide proxy-empty-guide">
+                <span>还没有导入代理订阅？可直接扫描本机已安装的 Clash / v2rayN 配置，或粘贴订阅链接。</span>
+                <div className="proxy-empty-actions">
+                  {onScanLocalProxy && (
+                    <button type="button" className="primary compact-btn" onClick={onScanLocalProxy}>
+                      一键扫描本机代理
+                    </button>
+                  )}
+                  {onImportSubscription && (
+                    <button type="button" className="secondary compact-btn" onClick={onImportSubscription}>
+                      导入订阅链接
+                    </button>
+                  )}
+                </div>
               </div>
-              <select
-                value={data.proxy_source}
-                disabled={locked}
-                onChange={(e) => onSelectSource(e.target.value)}
-              >
-                <option value="">{sources.length ? "选择订阅…" : "暂无订阅，可点右侧立即导入"}</option>
-                {sources.map((s) => (
-                  <option key={s.name} value={s.name}>{s.label}（{s.nodes} 个节点）</option>
-                ))}
-              </select>
-            </label>
-            <label className="wide">
-              <span>节点</span>
-              <NodePicker
-                nodes={nodes}
-                value={data.proxy_node}
-                disabled={locked || !data.proxy_source}
-                placeholder={data.proxy_source ? "选择节点…" : "请先选择订阅"}
-                onChange={(node) => onChange({ proxy_node: node })}
-              />
-            </label>
+            ) : (
+              <>
+                <label className="wide">
+                  <div className="sub-label-bar">
+                    <FieldLabel tip="支持 Clash / v2rayN / 节点链接导入的订阅。">代理订阅</FieldLabel>
+                    {!locked && (
+                      <div className="sub-inline-actions">
+                        {onScanLocalProxy && (
+                          <button type="button" className="inline-link-btn" onClick={onScanLocalProxy}>
+                            扫描本机代理
+                          </button>
+                        )}
+                        {onImportSubscription && (
+                          <button type="button" className="inline-link-btn" onClick={onImportSubscription}>
+                            ＋ 导入链接
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <select
+                    value={data.proxy_source}
+                    disabled={locked}
+                    onChange={(e) => onSelectSource(e.target.value)}
+                  >
+                    <option value="">{sources.length ? "选择订阅…" : "暂无订阅"}</option>
+                    {sources.map((s) => (
+                      <option key={s.name} value={s.name}>{s.label}（{s.nodes} 个节点）</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="wide">
+                  <span>节点</span>
+                  <NodePicker
+                    nodes={nodes}
+                    value={data.proxy_node}
+                    country={data.country}
+                    disabled={locked || !data.proxy_source}
+                    placeholder={data.proxy_source ? "选择节点…" : "请先选择订阅"}
+                    onChange={(node) => onChange({ proxy_node: node })}
+                  />
+                </label>
+              </>
+            )}
           </div>
         )}
         {netChoice === "custom" && (
@@ -183,6 +217,17 @@ export function IdentityFormFields({
                 />
               )}
             </div>
+            {!locked && systemProxyServer && data.proxy_server.trim() !== systemProxyServer && (
+              <div className="sys-proxy-bar">
+                <button
+                  type="button"
+                  className="node-recommend-chip"
+                  onClick={() => { setProxyResult(null); onChange({ proxy_server: systemProxyServer }); }}
+                >
+                  使用当前系统代理：{systemProxyServer}
+                </button>
+              </div>
+            )}
             {proxyResult && (
               <div className={`proxy-check-result ${proxyResult.ok ? "ok" : "bad"}`}>
                 <span>{proxyResult.ok ? "✓" : "!"}</span>

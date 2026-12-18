@@ -25,8 +25,10 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
@@ -198,22 +200,370 @@ def _load_yaml_tolerant(yaml_mod, text: str):
     return None, last_err
 
 
+def _b64_decode_padded(text: str) -> bytes:
+    cleaned = re.sub(r"\s+", "", text).replace("-", "+").replace("_", "/")
+    pad = (-len(cleaned)) % 4
+    return base64.b64decode(cleaned + ("=" * pad))
+
+
+def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
+    """Convert common proxy share URIs (vmess/vless/trojan/ss/hy2) into a mihomo proxy dict."""
+    raw = uri.strip()
+    if not raw or "://" not in raw:
+        return None
+    scheme, rest = raw.split("://", 1)
+    scheme = scheme.lower()
+
+    if scheme == "vmess":
+        try:
+            payload = json.loads(_decode_text(_b64_decode_padded(rest)))
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        server = str(payload.get("add") or "").strip()
+        try:
+            port = int(payload.get("port") or 0)
+        except (TypeError, ValueError):
+            return None
+        uid = str(payload.get("id") or "").strip()
+        if not server or port <= 0 or not uid:
+            return None
+        name = str(payload.get("ps") or f"VMess-{index}").strip()
+        net = str(payload.get("net") or "tcp").lower()
+        tls = str(payload.get("tls") or "").lower() in ("tls", "1", "true")
+        proxy: Dict[str, Any] = {
+            "name": name,
+            "type": "vmess",
+            "server": server,
+            "port": port,
+            "uuid": uid,
+            "alterId": int(payload.get("aid") or 0),
+            "cipher": str(payload.get("scy") or "auto"),
+            "udp": True,
+        }
+        if tls:
+            proxy["tls"] = True
+            sni = str(payload.get("sni") or payload.get("host") or "").strip()
+            if sni:
+                proxy["servername"] = sni
+        if net == "ws":
+            proxy["network"] = "ws"
+            ws_opts: Dict[str, Any] = {"path": str(payload.get("path") or "/")}
+            if payload.get("host"):
+                ws_opts["headers"] = {"Host": str(payload["host"])}
+            proxy["ws-opts"] = ws_opts
+        elif net == "grpc":
+            proxy["network"] = "grpc"
+            if payload.get("path"):
+                proxy["grpc-opts"] = {"grpc-service-name": str(payload["path"])}
+        return proxy
+
+    if scheme == "vless":
+        parsed = urllib.parse.urlsplit(raw)
+        server = parsed.hostname or ""
+        port = parsed.port or 0
+        uid = urllib.parse.unquote(parsed.username or "")
+        if not server or port <= 0 or not uid:
+            return None
+        qs = urllib.parse.parse_qs(parsed.query)
+        q = lambda k, default="": (qs.get(k) or [default])[0]
+        name = urllib.parse.unquote(parsed.fragment or "").strip() or f"VLESS-{index}"
+        net = q("type", "tcp").lower()
+        sec = q("security", "").lower()
+        proxy = {
+            "name": name,
+            "type": "vless",
+            "server": server,
+            "port": port,
+            "uuid": uid,
+            "udp": True,
+            "network": net,
+        }
+        if q("flow"):
+            proxy["flow"] = q("flow")
+        if sec in ("tls", "reality"):
+            proxy["tls"] = True
+            sni = q("sni") or q("host")
+            if sni:
+                proxy["servername"] = sni
+            if q("fp"):
+                proxy["client-fingerprint"] = q("fp")
+            if sec == "reality":
+                ropts: Dict[str, Any] = {}
+                if q("pbk"):
+                    ropts["public-key"] = q("pbk")
+                if q("sid"):
+                    ropts["short-id"] = q("sid")
+                if ropts:
+                    proxy["reality-opts"] = ropts
+        if net == "ws":
+            ws_opts = {"path": q("path", "/")}
+            if q("host"):
+                ws_opts["headers"] = {"Host": q("host")}
+            proxy["ws-opts"] = ws_opts
+        elif net == "grpc" and q("serviceName"):
+            proxy["grpc-opts"] = {"grpc-service-name": q("serviceName")}
+        return proxy
+
+    if scheme == "trojan":
+        parsed = urllib.parse.urlsplit(raw)
+        server = parsed.hostname or ""
+        port = parsed.port or 0
+        password = urllib.parse.unquote(parsed.username or "")
+        if not server or port <= 0 or not password:
+            return None
+        qs = urllib.parse.parse_qs(parsed.query)
+        q = lambda k, default="": (qs.get(k) or [default])[0]
+        name = urllib.parse.unquote(parsed.fragment or "").strip() or f"Trojan-{index}"
+        proxy = {
+            "name": name,
+            "type": "trojan",
+            "server": server,
+            "port": port,
+            "password": password,
+            "udp": True,
+        }
+        sni = q("sni") or q("peer")
+        if sni:
+            proxy["sni"] = sni
+        if q("allowInsecure") in ("1", "true"):
+            proxy["skip-cert-verify"] = True
+        net = q("type", "tcp").lower()
+        if net == "ws":
+            proxy["network"] = "ws"
+            ws_opts = {"path": q("path", "/")}
+            if q("host"):
+                ws_opts["headers"] = {"Host": q("host")}
+            proxy["ws-opts"] = ws_opts
+        return proxy
+
+    if scheme == "ss":
+        frag = ""
+        body = rest
+        if "#" in body:
+            body, frag = body.split("#", 1)
+        body = body.split("?", 1)[0]
+        name = urllib.parse.unquote(frag).strip() or f"SS-{index}"
+        if "@" not in body:
+            try:
+                body = _decode_text(_b64_decode_padded(body))
+            except Exception:
+                return None
+        if "@" not in body:
+            return None
+        userinfo, hostport = body.rsplit("@", 1)
+        if ":" not in userinfo:
+            try:
+                userinfo = _decode_text(_b64_decode_padded(userinfo))
+            except Exception:
+                return None
+        if ":" not in userinfo or ":" not in hostport:
+            return None
+        cipher, password = userinfo.split(":", 1)
+        parsed_hp = urllib.parse.urlsplit(f"ss://{hostport}")
+        server = parsed_hp.hostname or ""
+        port = parsed_hp.port or 0
+        if not server or port <= 0 or not cipher:
+            return None
+        return {
+            "name": name,
+            "type": "ss",
+            "server": server,
+            "port": port,
+            "cipher": cipher,
+            "password": password,
+            "udp": True,
+        }
+
+    if scheme in ("hysteria2", "hy2"):
+        parsed = urllib.parse.urlsplit(raw)
+        server = parsed.hostname or ""
+        port = parsed.port or 0
+        password = urllib.parse.unquote(parsed.username or "")
+        if not server or port <= 0 or not password:
+            return None
+        qs = urllib.parse.parse_qs(parsed.query)
+        q = lambda k, default="": (qs.get(k) or [default])[0]
+        name = urllib.parse.unquote(parsed.fragment or "").strip() or f"Hysteria2-{index}"
+        proxy = {
+            "name": name,
+            "type": "hysteria2",
+            "server": server,
+            "port": port,
+            "password": password,
+        }
+        if q("sni"):
+            proxy["sni"] = q("sni")
+        if q("insecure") in ("1", "true"):
+            proxy["skip-cert-verify"] = True
+        if q("obfs"):
+            proxy["obfs"] = q("obfs")
+            if q("obfs-password"):
+                proxy["obfs-password"] = q("obfs-password")
+        return proxy
+
+    return None
+
+
+def _parse_uri_lines(text: str) -> Optional[Dict[str, Any]]:
+    """Parse newline-separated proxy share URIs (plaintext or base64-encoded)."""
+    candidates = [text]
+    stripped = text.strip()
+    if stripped and "://" not in stripped:
+        try:
+            decoded = _decode_text(_b64_decode_padded(stripped))
+            if "://" in decoded:
+                candidates.insert(0, decoded)
+        except Exception:
+            pass
+    for candidate in candidates:
+        proxies: List[Dict[str, Any]] = []
+        seen_names: Dict[str, int] = {}
+        for line in candidate.splitlines():
+            item = _parse_share_uri(line, len(proxies) + 1)
+            if not item:
+                continue
+            base_name = item["name"]
+            count = seen_names.get(base_name, 0) + 1
+            seen_names[base_name] = count
+            if count > 1:
+                item["name"] = f"{base_name}-{count}"
+            proxies.append(item)
+        if proxies:
+            return {"proxies": proxies}
+    return None
+
+
+def parse_v2rayn_db(db_path: Path) -> Dict[str, Any]:
+    """Read proxy nodes from v2rayN's `guiNDB.db` SQLite database."""
+    if not db_path.is_file():
+        raise ValueError(f"找不到 v2rayN 数据库：{db_path}")
+    type_map = {1: "vmess", 3: "ss", 4: "socks5", 5: "vless", 6: "trojan", 7: "hysteria2", 9: "http"}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(ProfileItem)").fetchall()}
+        if not cols:
+            raise ValueError("不是有效的 v2rayN guiNDB.db（缺少 ProfileItem 表）")
+        rows = conn.execute("SELECT * FROM ProfileItem").fetchall()
+    finally:
+        conn.close()
+
+    proxies: List[Dict[str, Any]] = []
+    seen_names: Dict[str, int] = {}
+    for row in rows:
+        data = dict(row)
+        ptype = type_map.get(int(data.get("ConfigType") or 0))
+        if not ptype:
+            continue
+        server = str(data.get("Address") or "").strip()
+        try:
+            port = int(data.get("Port") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not server or port <= 0:
+            continue
+        base_name = str(data.get("Remarks") or f"{ptype.upper()}-{len(proxies) + 1}").strip()
+        cnt = seen_names.get(base_name, 0) + 1
+        seen_names[base_name] = cnt
+        name = base_name if cnt == 1 else f"{base_name}-{cnt}"
+
+        uid = str(data.get("Id") or "").strip()
+        sec = str(data.get("Security") or "").strip()
+        stream_sec = str(data.get("StreamSecurity") or "").strip().lower()
+        net = str(data.get("Network") or "tcp").strip().lower()
+        sni = str(data.get("Sni") or "").strip()
+        host = str(data.get("RequestHost") or "").strip()
+        path = str(data.get("Path") or "").strip()
+
+        proxy: Dict[str, Any] = {"name": name, "type": ptype, "server": server, "port": port}
+        if ptype == "vmess":
+            if not uid:
+                continue
+            proxy.update({"uuid": uid, "alterId": int(data.get("AlterId") or 0), "cipher": sec or "auto", "udp": True})
+        elif ptype == "vless":
+            if not uid:
+                continue
+            proxy.update({"uuid": uid, "udp": True, "network": net})
+            if data.get("Flow"):
+                proxy["flow"] = str(data["Flow"])
+        elif ptype == "trojan":
+            if not uid:
+                continue
+            proxy.update({"password": uid, "udp": True})
+            if sni:
+                proxy["sni"] = sni
+        elif ptype == "ss":
+            if not uid or not sec:
+                continue
+            proxy.update({"cipher": sec, "password": uid, "udp": True})
+        elif ptype == "hysteria2":
+            if not uid:
+                continue
+            proxy["password"] = uid
+            if sni:
+                proxy["sni"] = sni
+        elif ptype in ("socks5", "http"):
+            if data.get("Security"):
+                proxy["username"] = str(data["Security"])
+            if uid:
+                proxy["password"] = uid
+
+        if ptype in ("vmess", "vless") and stream_sec in ("tls", "reality"):
+            proxy["tls"] = True
+            if sni or host:
+                proxy["servername"] = sni or host
+            if data.get("Fingerprint"):
+                proxy["client-fingerprint"] = str(data["Fingerprint"])
+            if stream_sec == "reality":
+                ropts: Dict[str, Any] = {}
+                if data.get("PublicKey"):
+                    ropts["public-key"] = str(data["PublicKey"])
+                if data.get("ShortId"):
+                    ropts["short-id"] = str(data["ShortId"])
+                if ropts:
+                    proxy["reality-opts"] = ropts
+        if ptype in ("vmess", "vless", "trojan") and net == "ws":
+            proxy["network"] = "ws"
+            ws_opts: Dict[str, Any] = {"path": path or "/"}
+            if host:
+                ws_opts["headers"] = {"Host": host}
+            proxy["ws-opts"] = ws_opts
+        elif ptype in ("vmess", "vless") and net == "grpc" and path:
+            proxy["network"] = "grpc"
+            proxy["grpc-opts"] = {"grpc-service-name": path}
+
+        proxies.append(proxy)
+    if not proxies:
+        raise ValueError("v2rayN 数据库中没有可导入的节点")
+    return {"proxies": proxies}
+
+
 def parse_config_text(text: str) -> Dict[str, Any]:
-    """Parse a Clash profile; tolerates stray TABs and base64-wrapped subscriptions."""
+    """Parse Clash YAML, Base64 YAML, or vmess/vless/trojan/ss/hy2 share URI lists."""
     yaml = _yaml()
     source = text.strip()
     if not source:
         raise ValueError("配置内容为空")
+
+    if any(source.lstrip().lower().startswith(p) for p in ("vmess://", "vless://", "trojan://", "ss://", "hy2://", "hysteria2://")):
+        uri_cfg = _parse_uri_lines(source)
+        if uri_cfg:
+            return uri_cfg
+
     config, yaml_err = _load_yaml_tolerant(yaml, source)
     if not isinstance(config, dict) or not isinstance(config.get("proxies"), list):
-        # Many subscription endpoints return base64(YAML) instead of YAML.
+        uri_cfg = _parse_uri_lines(source)
+        if uri_cfg:
+            return uri_cfg
         try:
-            decoded = base64.b64decode(re.sub(r"\s+", "", source), validate=True)
+            decoded = _b64_decode_padded(source)
             decoded_cfg, _ = _load_yaml_tolerant(yaml, _decode_text(decoded))
-            if isinstance(decoded_cfg, dict):
+            if isinstance(decoded_cfg, dict) and isinstance(decoded_cfg.get("proxies"), list):
                 config = decoded_cfg
                 yaml_err = None
-        except Exception:  # noqa: BLE001 -- not a base64 subscription either
+        except Exception:  # noqa: BLE001 -- not base64 either
             pass
     if not isinstance(config, dict):
         if yaml_err is not None:
@@ -222,7 +572,7 @@ def parse_config_text(text: str) -> Dict[str, Any]:
                 raise ValueError(
                     f"无法解析该配置（第 {mark.line + 1} 行语法错误：{getattr(yaml_err, 'problem', yaml_err)}）"
                 )
-        raise ValueError("无法解析该配置：不是有效的 Clash YAML")
+        raise ValueError("无法解析该配置：请确认是有效的 Clash YAML 或节点分享链接")
     proxies = config.get("proxies")
     if not isinstance(proxies, list) or not proxies:
         raise ValueError("该配置中没有 proxies 节点，无法导入")
@@ -288,20 +638,25 @@ def import_subscription(
         path = Path(value).expanduser()
         if not path.is_file():
             raise ValueError(f"文件不存在：{path}")
-        raw = path.read_bytes()
-        default_name = path.stem
+        if path.suffix.lower() == ".db":
+            config = parse_v2rayn_db(path)
+            default_name = "v2rayN"
+        else:
+            raw = path.read_bytes()
+            config = parse_config_text(_decode_text(raw))
+            default_name = path.stem
     elif kind == "url":
         if not value.lower().startswith(("http://", "https://")):
             raise ValueError("订阅链接必须以 http:// 或 https:// 开头")
         raw = _fetch(value)
+        config = parse_config_text(_decode_text(raw))
         default_name = _name_from_url(value)
     elif kind == "text":
-        raw = value.encode("utf-8")
+        config = parse_config_text(value)
         default_name = "subscription"
     else:
         raise ValueError(f"不支持的导入方式：{kind}")
 
-    config = parse_config_text(_decode_text(raw))
     nodes = node_list(config)
     if not nodes:
         raise ValueError("该配置中没有可用的代理节点")
@@ -594,27 +949,62 @@ def _clash_display_names(directory: Path) -> Dict[str, str]:
     return out
 
 
-def discover_clash_configs() -> List[Dict[str, Any]]:
-    """YAML profiles with real nodes that a local Clash client already has."""
+def _v2rayn_db_candidates() -> List[Path]:
     home = Path.home()
     app_data = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
-    directories = [
-        app_data / "io.github.clash-verge-rev.clash-verge-rev" / "profiles",
-        app_data / "com.github.clash-verge-rev.clash-verge-rev" / "profiles",
-        app_data / "clash-verge" / "profiles",
-        app_data / "Clash Verge" / "profiles",
-        home / ".config" / "clash" / "profiles",
-        home / ".config" / "clash-verge" / "profiles",
-        home / ".config" / "mihomo" / "profiles",
+    local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+    candidates = [
+        app_data / "v2rayN" / "guiConfigs" / "guiNDB.db",
+        local_app / "v2rayN" / "guiConfigs" / "guiNDB.db",
+        home / "v2rayN" / "guiConfigs" / "guiNDB.db",
     ]
-    single_files = [
-        home / ".config" / "clash" / "config.yaml",
-        home / ".config" / "clash" / "config.yml",
+    for drive in ("C:", "D:", "E:"):
+        for folder in ("v2rayN", "v2rayN-windows-64", "Tools\\v2rayN", "Green\\v2rayN", "Program Files\\v2rayN"):
+            candidates.append(Path(f"{drive}\\{folder}\\guiConfigs\\guiNDB.db"))
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-Process v2rayN -ErrorAction SilentlyContinue | Select-Object -First 1).Path"],
+                capture_output=True, text=True, timeout=3,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            exe = (proc.stdout or "").strip()
+            if exe:
+                candidates.insert(0, Path(exe).parent / "guiConfigs" / "guiNDB.db")
+        except Exception:
+            pass
+    return candidates
+
+
+def discover_clash_configs() -> List[Dict[str, Any]]:
+    """Auto-discover local proxy configs from Clash Verge, CFW, FlClash, Mihomo Party, Nyanpasu, and v2rayN."""
+    home = Path.home()
+    app_data = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+    local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+    directories: List[tuple[str, Path]] = [
+        ("Clash Verge", app_data / "io.github.clash-verge-rev.clash-verge-rev" / "profiles"),
+        ("Clash Verge", app_data / "com.github.clash-verge-rev.clash-verge-rev" / "profiles"),
+        ("Clash Verge", app_data / "clash-verge" / "profiles"),
+        ("Clash Verge", app_data / "Clash Verge" / "profiles"),
+        ("FlClash", app_data / "com.follow.clash" / "profiles"),
+        ("FlClash", local_app / "FlClash" / "profiles"),
+        ("Mihomo Party", app_data / "mihomo-party" / "profiles"),
+        ("Clash Party", app_data / "clash-party" / "profiles"),
+        ("Clash Nyanpasu", app_data / "clash-nyanpasu" / "profiles"),
+        ("Sparkle", app_data / "sparkle" / "profiles"),
+        ("Clash", home / ".config" / "clash" / "profiles"),
+        ("Clash Verge", home / ".config" / "clash-verge" / "profiles"),
+        ("Mihomo", home / ".config" / "mihomo" / "profiles"),
+    ]
+    single_files: List[tuple[str, Path]] = [
+        ("Clash", home / ".config" / "clash" / "config.yaml"),
+        ("Clash", home / ".config" / "clash" / "config.yml"),
     ]
     seen = set()
     out: List[Dict[str, Any]] = []
 
-    def add(entry: Path, titles: Optional[Dict[str, str]] = None) -> None:
+    def add(entry: Path, client: str, titles: Optional[Dict[str, str]] = None) -> None:
         if entry in seen or not entry.is_file():
             return
         seen.add(entry)
@@ -623,7 +1013,7 @@ def discover_clash_configs() -> List[Dict[str, Any]]:
                 entry.read_text(encoding="utf-8", errors="replace")
             )))
         except (OSError, ValueError):
-            return  # merge/script-only profiles carry no nodes
+            return
         if count:
             title = (titles or {}).get(entry.name, "").strip()
             if title.lower().endswith((".yaml", ".yml")):
@@ -633,9 +1023,10 @@ def discover_clash_configs() -> List[Dict[str, Any]]:
                 "file": entry.name,
                 "path": str(entry),
                 "nodes": count,
+                "client": client,
             })
 
-    for directory in directories:
+    for client, directory in directories:
         if not directory.is_dir():
             continue
         try:
@@ -645,9 +1036,26 @@ def discover_clash_configs() -> List[Dict[str, Any]]:
         titles = _clash_display_names(directory)
         for entry in entries:
             if entry.suffix.lower() in (".yaml", ".yml"):
-                add(entry, titles)
-    for entry in single_files:
-        add(entry)
+                add(entry, client, titles)
+    for client, entry in single_files:
+        add(entry, client)
+
+    for db_path in _v2rayn_db_candidates():
+        if db_path in seen or not db_path.is_file():
+            continue
+        seen.add(db_path)
+        try:
+            count = len(node_list(parse_v2rayn_db(db_path)))
+        except Exception:
+            continue
+        if count:
+            out.append({
+                "name": "v2rayN 节点",
+                "file": db_path.name,
+                "path": str(db_path),
+                "nodes": count,
+                "client": "v2rayN",
+            })
     return out
 
 

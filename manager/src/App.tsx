@@ -7,7 +7,7 @@ import {
   saveDownloadSettings, downloadSettings, testDownloadProxy, importRuntimeArchive, openRuntimeDownloadsDir, fontOverview, type FontOverview,
   clashConfigs, cloneIdentity, createIdentity, dataOverview, deleteIdentity, editIdentity, environmentCheck,
   exportAllData, exportCookies, exportPack, extImport, extInstall, extList, extRemove, extSearch, importAllData, importCookies, importPack, launchHistory, launchIdentity, listIdentities, openDataDir,
-  proxyDelete, proxyImport, proxyNodes, proxyRefresh, proxyRename, proxySetCore, proxySources, rebuildIdentity, reorderIdentities, stopIdentity, stopAllIdentities, type EnvironmentCheck,
+  proxyDelete, proxyImport, proxyNodes, proxyRefresh, proxyRename, proxySetCore, proxySources, rebuildIdentity, reorderIdentities, stopIdentity, stopAllIdentities, systemProxy, type EnvironmentCheck,
 } from "./api";
 import {
   APP_ICON, COUNTRY_OPTIONS, CREATE_PRESETS, DOWNLOAD_ROUTES_FAILED, EVENT_LABEL, EXT_SOURCE_LABEL, OS_LABELS, VIEW_LABEL,
@@ -128,6 +128,9 @@ export default function App() {
   const [showClash, setShowClash] = useState(false);
   const [clashLabels, setClashLabels] = useState<Record<string, string>>({});
   const [subBusy, setSubBusy] = useState<string | null>(null);
+  const [sysProxyServer, setSysProxyServer] = useState("");
+  const [expandedSub, setExpandedSub] = useState<string | null>(null);
+  const [subNodeCache, setSubNodeCache] = useState<Record<string, ProxyNode[]>>({});
   const [dataInfo, setDataInfo] = useState<DataOverview | null>(null);
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -650,15 +653,30 @@ export default function App() {
   }
 
   async function scanClash() {
-    setSubBusy("正在扫描 Clash 配置…");
+    setSubBusy("正在扫描本机代理配置（Clash / v2rayN）…");
     try {
       const configs = (await clashConfigs()).configs;
       setLocalClashConfigs(configs);
       setClashLabels(Object.fromEntries(configs.map((c) => [c.path, c.name])));
-      if (!configs.length) dialogs.showToast("未扫描到包含节点的 Clash 配置", "info");
+      if (!configs.length) dialogs.showToast("未扫描到本机 Clash / v2rayN 代理配置", "info");
       else setShowClash(true);
     } catch (e) { dialogs.showError(e, "扫描失败"); }
     finally { setSubBusy(null); }
+  }
+
+  async function toggleSubNodes(sourceName: string) {
+    if (expandedSub === sourceName) {
+      setExpandedSub(null);
+      return;
+    }
+    setExpandedSub(sourceName);
+    if (subNodeCache[sourceName]) return;
+    try {
+      const result = await proxyNodes(sourceName);
+      setSubNodeCache((prev) => ({ ...prev, [sourceName]: result.nodes }));
+    } catch (e) {
+      dialogs.showError(e, "读取节点失败");
+    }
   }
 
   async function loadData() {
@@ -743,6 +761,11 @@ export default function App() {
   }
 
   function openDataFolder() { openDataDir().catch((e) => dialogs.showError(e)); }
+  function refreshSystemProxy() {
+    systemProxy()
+      .then((res) => setSysProxyServer(res.enabled && res.server ? res.server : ""))
+      .catch(() => setSysProxyServer(""));
+  }
   function openCreate() {
     if (!environmentRef.current?.ready) {
       dialogs.showToast("请先点击「一键配置运行环境」完成初始化", "warning");
@@ -754,6 +777,7 @@ export default function App() {
     setNetChoice("direct");
     setSubNodes([]);
     setShowCreate(true);
+    refreshSystemProxy();
     if (!proxyLoaded) void loadProxy();
   }
   function chooseSubSource(source: string, forEdit: boolean) {
@@ -761,22 +785,35 @@ export default function App() {
     else setForm({ ...form, proxy_source: source || null, proxy_node: null });
     loadNodes(source, forEdit);
   }
-  async function doImport(kind: "file" | "url", value: string, label = "") {
+  function autoSelectImportedSource(sourceName: string) {
+    if (showCreate) {
+      setNetChoice("sub");
+      setForm((prev) => ({ ...prev, proxy_source: sourceName, proxy_node: null }));
+      void loadNodes(sourceName, false);
+    } else if (editTarget && !editLive) {
+      setEditNetChoice("sub");
+      setEditForm((prev) => ({ ...prev, proxy_source: sourceName, proxy_node: "" }));
+      void loadNodes(sourceName, true);
+    }
+  }
+  async function doImport(kind: "file" | "url" | "text", value: string, label = "") {
     setSubBusy("正在导入订阅…");
     try {
       const result = await proxyImport(kind, value, "", label);
       await loadProxy();
+      setSubNodeCache((prev) => ({ ...prev, [result.name]: result.nodes }));
+      autoSelectImportedSource(result.name);
       dialogs.showToast(`已导入「${result.label}」（${result.count} 个节点）`);
     } catch (e) { dialogs.showError(e, "导入订阅失败"); }
     finally { setSubBusy(null); }
   }
-  async function importBy(kind: "file" | "url") {
+  async function importBy(kind: "file" | "url" | "text") {
     if (kind === "file") {
       try {
         const chosen = await pickDialog({
           kind: "open_file",
-          title: "选择 Clash 配置文件",
-          filter: "Clash 配置 (*.yaml;*.yml)|*.yaml;*.yml|所有文件 (*.*)|*.*",
+          title: "选择代理配置文件（Clash YAML / v2rayN guiNDB.db / 节点文本）",
+          filter: "代理配置 (*.yaml;*.yml;*.db;*.txt)|*.yaml;*.yml;*.db;*.txt|所有文件 (*.*)|*.*",
           defaultDir: "downloads",
         });
         if (!chosen) return;
@@ -784,10 +821,24 @@ export default function App() {
       } catch (e) { dialogs.showError(e, "选择文件失败"); }
       return;
     }
+    if (kind === "text") {
+      const result = await dialogs.showPrompt({
+        title: "粘贴节点链接",
+        description: "支持 vmess://、vless://、trojan://、ss://、hy2://（每行一条），或直接粘贴 Base64 / Clash YAML 文本。",
+        fields: [
+          { key: "text", label: "节点链接或配置内容", placeholder: "vless://...\nvmess://...\ntrojan://...", required: true, multiline: true, rows: 6 },
+          { key: "label", label: "备注名（选填）", placeholder: "留空自动命名" },
+        ],
+        confirmLabel: "导入",
+      });
+      if (!result?.text) return;
+      await doImport("text", result.text, result.label ?? "");
+      return;
+    }
     const result = await dialogs.showPrompt({
       title: "导入订阅链接",
       fields: [
-        { key: "url", label: "Clash 订阅链接（http / https）", placeholder: "https://…", required: true },
+        { key: "url", label: "订阅链接（支持 Clash YAML 与通用 Base64 订阅）", placeholder: "https://…", required: true },
         { key: "label", label: "备注名（选填）", placeholder: "留空自动命名" },
       ],
       confirmLabel: "导入",
@@ -795,21 +846,25 @@ export default function App() {
     if (!result?.url) return;
     await doImport("url", result.url, result.label ?? "");
   }
-  function importFromClash(config: ClashConfig) {
-    void doImport("file", config.path, (clashLabels[config.path] ?? config.name).trim());
+  async function importFromClash(config: ClashConfig) {
+    await doImport("file", config.path, (clashLabels[config.path] ?? config.name).trim());
+    if (showCreate || editTarget) setShowClash(false);
   }
   async function importAllClash() {
     if (!localClashConfigs.length) return;
     try {
       const total = localClashConfigs.length;
+      let firstImported = "";
       for (let index = 0; index < total; index += 1) {
         const config = localClashConfigs[index];
         setSubBusy(`正在导入 ${index + 1}/${total}：${config.name}`);
-        await proxyImport("file", config.path, "", (clashLabels[config.path] ?? config.name).trim());
+        const imported = await proxyImport("file", config.path, "", (clashLabels[config.path] ?? config.name).trim());
+        if (!firstImported) firstImported = imported.name;
       }
       await loadProxy();
       setShowClash(false);
-      dialogs.showToast(`已导入 ${total} 个 Clash 配置`);
+      if (firstImported) autoSelectImportedSource(firstImported);
+      dialogs.showToast(`已导入 ${total} 个本机代理配置`);
     } catch (e) { dialogs.showError(e, "批量导入失败"); }
     finally { setSubBusy(null); }
   }
@@ -911,6 +966,7 @@ export default function App() {
     });
     setEditNetChoice(it.network_mode === "direct" ? "direct" : subscription ? "sub" : "custom");
     loadNodes(subscription ? it.proxy_source ?? "" : "", true);
+    refreshSystemProxy();
     if (!proxyLoaded) void loadProxy();
     if (!extLoaded) void loadExtensions();
   }
@@ -1424,8 +1480,9 @@ export default function App() {
               <div className="page-heading">
                 <h1>代理管理</h1>
                 <div className="heading-actions">
+                  <button className="secondary" onClick={() => importBy("text")} disabled={!!subBusy}>粘贴节点</button>
                   <button className="secondary" onClick={() => importBy("file")} disabled={!!subBusy}>导入文件</button>
-                  <button className="secondary" onClick={scanClash} disabled={!!subBusy}>扫描 Clash</button>
+                  <button className="secondary" onClick={scanClash} disabled={!!subBusy}>扫描本机代理</button>
                   <button className="primary" onClick={() => importBy("url")} disabled={!!subBusy}>＋ 订阅链接</button>
                 </div>
               </div>
@@ -1454,8 +1511,37 @@ export default function App() {
               <section className="panel panel-pad">
                 <h3 className="block-title">代理订阅</h3>
                 {proxySourceList.length === 0
-                  ? <div className="empty-mini compact-empty">暂无订阅，可点击右上角导入订阅链接或扫描本机 Clash</div>
-                  : <div className="sub-list">{proxySourceList.map((s) => <div className="sub-row" key={s.name}><div className="sub-info"><strong>{s.label}</strong><span>{s.nodes} 个节点 · {s.updated_at}</span></div><div className="row-actions">{s.url && <button className="secondary" onClick={() => void refreshSource(s)} disabled={!!subBusy}>更新</button>}<button className="secondary" onClick={() => renameSource(s)} disabled={!!subBusy}>备注</button><button className="more-action danger-text" onClick={() => removeSource(s)} disabled={!!subBusy}>删除</button></div></div>)}</div>}
+                  ? <div className="empty-mini compact-empty">暂无订阅，可点击右上角「扫描本机代理」（支持 Clash / v2rayN）、粘贴节点或导入订阅链接</div>
+                  : <div className="sub-list">{proxySourceList.map((s) => {
+                    const isOpen = expandedSub === s.name;
+                    const cachedNodes = subNodeCache[s.name];
+                    return (
+                      <div className="sub-item-wrap" key={s.name}>
+                        <div className="sub-row">
+                          <div className="sub-info"><strong>{s.label}</strong><span>{s.nodes} 个节点 · {s.updated_at}</span></div>
+                          <div className="row-actions">
+                            <button className="secondary" onClick={() => void toggleSubNodes(s.name)} disabled={!!subBusy}>{isOpen ? "收起" : "查看节点"}</button>
+                            {s.url && <button className="secondary" onClick={() => void refreshSource(s)} disabled={!!subBusy}>更新</button>}
+                            <button className="secondary" onClick={() => renameSource(s)} disabled={!!subBusy}>备注</button>
+                            <button className="more-action danger-text" onClick={() => removeSource(s)} disabled={!!subBusy}>删除</button>
+                          </div>
+                        </div>
+                        {isOpen && (
+                          <div className="sub-nodes-preview">
+                            {!cachedNodes
+                              ? <span className="sub-nodes-loading">正在加载节点…</span>
+                              : cachedNodes.length === 0
+                                ? <span className="sub-nodes-loading">暂无节点</span>
+                                : cachedNodes.map((n) => (
+                                  <span className="sub-node-chip" key={n.name} title={`${n.name} (${n.type})`}>
+                                    {n.name}{n.type ? <small>{n.type}</small> : null}
+                                  </span>
+                                ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}</div>}
               </section>
               <section className="panel panel-pad">
                 <h3 className="block-title">已分配代理的环境</h3>
@@ -1548,7 +1634,12 @@ export default function App() {
                 key={preset.label}
                 type="button"
                 className={`preset-chip ${form.os === preset.os && form.country === preset.country ? "active" : ""}`}
-                onClick={() => setForm({ ...form, os: preset.os, country: preset.country })}
+                onClick={() => setForm((prev) => ({
+                  ...prev,
+                  os: preset.os,
+                  country: preset.country,
+                  name: prev.name.trim() ? prev.name : preset.label,
+                }))}
               >
                 {preset.label}
               </button>
@@ -1574,8 +1665,10 @@ export default function App() {
             onNetChoice={setNetChoice}
             onSelectSource={(src) => chooseSubSource(src, false)}
             onImportSubscription={() => void importBy("url")}
+            onScanLocalProxy={() => void scanClash()}
             onOpenProxySettings={() => { setShowCreate(false); setView("proxy"); }}
             onTestProxy={testProxyResult}
+            systemProxyServer={sysProxyServer}
           />
           <div className="modal-footer">
             <button className="secondary" disabled={busy.has("create")} onClick={() => setShowCreate(false)}>取消</button>
@@ -1618,8 +1711,10 @@ export default function App() {
             onNetChoice={setEditNetChoice}
             onSelectSource={(src) => chooseSubSource(src, true)}
             onImportSubscription={() => void importBy("url")}
+            onScanLocalProxy={() => void scanClash()}
             onOpenProxySettings={() => { setEditTarget(null); setView("proxy"); }}
             onTestProxy={testProxyResult}
+            systemProxyServer={sysProxyServer}
           />
           <section className="edit-section">
             <SectionTitle tip="开关仅在下一次启动时决定是否加载该扩展，不重建环境指纹，不影响 Cookie 与登录状态。">
@@ -1710,11 +1805,12 @@ export default function App() {
       )}
 
       {showClash && (
-        <Modal title={`扫描到的 Clash 配置（${localClashConfigs.length}）`} onClose={() => setShowClash(false)}>
+        <Modal title={`扫描到的本机代理配置（${localClashConfigs.length}）`} onClose={() => setShowClash(false)}>
           <div className="sub-list clash-list">{localClashConfigs.map((c) => <div className="sub-row" key={c.path}>
+            {c.client && <span className="client-badge">{c.client}</span>}
             <input className="clash-name" value={clashLabels[c.path] ?? ""} placeholder={c.name} onChange={(e) => setClashLabels({ ...clashLabels, [c.path]: e.target.value })} disabled={!!subBusy} />
             <span className="clash-meta">{c.nodes} 个节点</span>
-            <button className="secondary" onClick={() => importFromClash(c)} disabled={!!subBusy}>导入</button>
+            <button className="secondary" onClick={() => void importFromClash(c)} disabled={!!subBusy}>导入</button>
           </div>)}</div>
           {subBusy && <div className="form-progress">{subBusy}</div>}
           <div className="modal-footer">

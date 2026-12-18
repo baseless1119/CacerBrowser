@@ -161,26 +161,80 @@ export function DownloadProgress({ state, onCancel }: { state: RuntimeStatus; on
   );
 }
 
+const COUNTRY_NODE_KEYWORDS: Record<string, string[]> = {
+  US: ["美国", "洛杉矶", "硅谷", "圣何塞", "纽约", "西雅图", "芝加哥", "达拉斯", "凤凰城", "us", "usa", "america", "united states", "los angeles", "new york", "seattle", "san jose", "🇺🇸"],
+  JP: ["日本", "东京", "大阪", "名古屋", "jp", "japan", "tokyo", "osaka", "🇯🇵"],
+  SG: ["新加坡", "狮城", "sg", "singapore", "🇸🇬"],
+  HK: ["香港", "港", "hk", "hong kong", "hongkong", "🇭🇰"],
+  TW: ["台湾", "台北", "新北", "tw", "taiwan", "taipei", "🇹🇼"],
+  GB: ["英国", "伦敦", "gb", "uk", "britain", "london", "🇬🇧"],
+  DE: ["德国", "法兰克福", "柏林", "de", "germany", "frankfurt", "🇩🇪"],
+  FR: ["法国", "巴黎", "fr", "france", "paris", "🇫🇷"],
+  KR: ["韩国", "首尔", "春川", "kr", "korea", "seoul", "🇰🇷"],
+  CA: ["加拿大", "多伦多", "温哥华", "ca", "canada", "toronto", "vancouver", "🇨🇦"],
+  AU: ["澳大利亚", "澳洲", "悉尼", "墨尔本", "au", "australia", "sydney", "🇦🇺"],
+  NL: ["荷兰", "阿姆斯特丹", "nl", "netherlands", "amsterdam", "🇳🇱"],
+  IN: ["印度", "孟买", "新德里", "in", "india", "mumbai", "🇮🇳"],
+  BR: ["巴西", "圣保罗", "br", "brazil", "🇧🇷"],
+  MY: ["马来西亚", "马来", "吉隆坡", "my", "malaysia", "🇲🇾"],
+  TH: ["泰国", "曼谷", "th", "thailand", "🇹🇭"],
+  VN: ["越南", "胡志明", "河内", "vn", "vietnam", "🇻🇳"],
+  ID: ["印尼", "印度尼西亚", "雅加达", "id", "indonesia", "🇮🇩"],
+  PH: ["菲律宾", "马尼拉", "ph", "philippines", "🇵🇭"],
+  RU: ["俄罗斯", "莫斯科", "ru", "russia", "🇷🇺"],
+  TR: ["土耳其", "伊斯坦布尔", "tr", "turkey", "🇹🇷"],
+  IT: ["意大利", "米兰", "罗马", "it", "italy", "🇮🇹"],
+  ES: ["西班牙", "马德里", "es", "spain", "🇪🇸"],
+  CH: ["瑞士", "苏黎世", "ch", "switzerland", "🇨🇭"],
+  SE: ["瑞典", "斯德哥尔摩", "se", "sweden", "🇸🇪"],
+};
+
+function matchesCountryNode(nodeName: string, country?: string): boolean {
+  if (!country) return false;
+  const keywords = COUNTRY_NODE_KEYWORDS[country.toUpperCase()];
+  if (!keywords) return false;
+  const lower = nodeName.toLowerCase();
+  return keywords.some((kw) => {
+    if (/^[a-z]{2,3}$/.test(kw)) {
+      return new RegExp(`(^|[^a-z])${kw}([^a-z]|$)`, "i").test(lower);
+    }
+    return lower.includes(kw);
+  });
+}
+
 /// Searchable dropdown for subscriptions that carry 50–200+ proxy nodes.
+/// Automatically floats nodes matching the selected environment country to the top.
 export function NodePicker({
   nodes,
   value,
+  country,
   disabled,
   placeholder,
   onChange,
 }: {
   nodes: ProxyNode[];
   value: string;
+  country?: string;
   disabled?: boolean;
   placeholder: string;
   onChange: (value: string) => void;
 }) {
   const [filter, setFilter] = useState("");
-  const filtered = useMemo(() => {
+  const { matched, others } = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return nodes;
-    return nodes.filter((n) => `${n.name} ${n.type}`.toLowerCase().includes(q));
-  }, [nodes, filter]);
+    const list = q
+      ? nodes.filter((n) => `${n.name} ${n.type}`.toLowerCase().includes(q))
+      : nodes;
+    const hit: ProxyNode[] = [];
+    const rest: ProxyNode[] = [];
+    for (const n of list) {
+      if (matchesCountryNode(n.name, country)) hit.push(n);
+      else rest.push(n);
+    }
+    return { matched: hit, others: rest };
+  }, [nodes, filter, country]);
+
+  const allFiltered = useMemo(() => [...matched, ...others], [matched, others]);
 
   return (
     <div className="node-picker">
@@ -193,16 +247,53 @@ export function NodePicker({
           placeholder={`筛选节点（共 ${nodes.length} 个，如 日本 / HK / IEPL）…`}
         />
       )}
+      {!disabled && matched.length > 0 && !filter.trim() && (
+        <div className="node-recommend-bar">
+          <span className="node-recommend-label">匹配当前地区</span>
+          {matched.slice(0, 3).map((n) => (
+            <button
+              key={n.name}
+              type="button"
+              className={`node-recommend-chip ${value === n.name ? "active" : ""}`}
+              onClick={() => onChange(n.name)}
+              title={n.name}
+            >
+              {n.name}
+            </button>
+          ))}
+        </div>
+      )}
       <select value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
         <option value="">{placeholder}</option>
-        {value && !filtered.some((n) => n.name === value) && (
+        {value && !allFiltered.some((n) => n.name === value) && (
           <option value={value}>{value}</option>
         )}
-        {filtered.map((n) => (
-          <option key={n.name} value={n.name}>
-            {n.name}{n.type ? ` · ${n.type}` : ""}
-          </option>
-        ))}
+        {matched.length > 0 ? (
+          <>
+            <optgroup label={`推荐 · 匹配当前地区（${matched.length}）`}>
+              {matched.map((n) => (
+                <option key={n.name} value={n.name}>
+                  {n.name}{n.type ? ` · ${n.type}` : ""}
+                </option>
+              ))}
+            </optgroup>
+            {others.length > 0 && (
+              <optgroup label={`其他节点（${others.length}）`}>
+                {others.map((n) => (
+                  <option key={n.name} value={n.name}>
+                    {n.name}{n.type ? ` · ${n.type}` : ""}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </>
+        ) : (
+          allFiltered.map((n) => (
+            <option key={n.name} value={n.name}>
+              {n.name}{n.type ? ` · ${n.type}` : ""}
+            </option>
+          ))
+        )}
       </select>
     </div>
   );

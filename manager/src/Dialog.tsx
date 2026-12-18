@@ -46,6 +46,8 @@ export interface PromptField {
   placeholder?: string;
   defaultValue?: string;
   required?: boolean;
+  multiline?: boolean;
+  rows?: number;
 }
 
 export interface PromptOptions {
@@ -223,12 +225,22 @@ export function PromptDialog({
           {options.fields.map((field, index) => (
             <label key={field.key} className="edit-field">
               <span>{field.label}{field.required && <em> *</em>}</span>
-              <input
-                autoFocus={index === 0}
-                value={values[field.key] ?? ""}
-                placeholder={field.placeholder}
-                onChange={(e) => setValues({ ...values, [field.key]: e.target.value })}
-              />
+              {field.multiline ? (
+                <textarea
+                  autoFocus={index === 0}
+                  rows={field.rows ?? 5}
+                  value={values[field.key] ?? ""}
+                  placeholder={field.placeholder}
+                  onChange={(e) => setValues({ ...values, [field.key]: e.target.value })}
+                />
+              ) : (
+                <input
+                  autoFocus={index === 0}
+                  value={values[field.key] ?? ""}
+                  placeholder={field.placeholder}
+                  onChange={(e) => setValues({ ...values, [field.key]: e.target.value })}
+                />
+              )}
             </label>
           ))}
         </div>

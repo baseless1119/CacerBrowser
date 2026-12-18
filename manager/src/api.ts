@@ -74,6 +74,7 @@ export interface ClashConfig {
   path: string;
   url?: string;
   nodes: number;
+  client?: string;
 }
 
 export interface SystemProxy {
