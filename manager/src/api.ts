@@ -1,7 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export interface CacheEntry { name: string; size: number | null; path: string }
+
+export function inactiveCaches() {
+  return invoke<CacheEntry[]>("inactive_caches");
+}
+
 export interface Identity {
   id: string;
+  damaged?: boolean;
   name: string;
   note: string;
   os: string;
@@ -18,6 +25,7 @@ export interface Identity {
   memory_cache: boolean;
   disabled_extensions: string[];
   running: boolean;
+  last_failure?: "failed" | "interrupted" | "network_failed" | "extension_failed";
   status?: "stopped" | "starting" | "running" | string;
   pid: number | null;
 }
@@ -97,7 +105,7 @@ export async function installRuntime(kind: "python" | "fonts", proxy: string, fo
 }
 export interface DownloadSettings { proxy: string; mirror: string }
 export const downloadSettings = () => invoke<DownloadSettings>("download_settings");
-export const saveDownloadSettings = (settings: DownloadSettings) => invoke<void>("save_download_settings", { settings });
+export const saveDownloadSettings = (settings: Pick<DownloadSettings, "proxy">) => invoke<void>("save_download_settings", { settings });
 export const testDownloadProxy = (proxy: string) =>
   invoke<{ ok: boolean; status: number; latency_ms: number }>("test_download_proxy", { proxy });
 export const importRuntimeArchive = (path: string) =>
@@ -165,7 +173,7 @@ export interface DownloadRecord {
   path: string;
   url?: string;
   directory: string;
-  size: number;
+  size: number | null;
   identity_id: string;
   identity_name: string;
   status: "completed" | "failed" | string;
@@ -177,8 +185,8 @@ export async function listDownloads(): Promise<DownloadRecord[]> {
   return invoke<DownloadRecord[]>("list_downloads");
 }
 
-export async function clearDownloads(): Promise<{ ok: boolean }> {
-  return invoke<{ ok: boolean }>("clear_downloads");
+export async function clearDownloads(ids: string[]): Promise<{ ok: boolean; removed: number }> {
+  return invoke<{ ok: boolean; removed: number }>("clear_downloads", { ids });
 }
 
 export interface EnvironmentCheck {
@@ -254,16 +262,31 @@ export async function exportPack(id: string, name: string, output?: string | nul
   return await invoke("export_pack", { id, name, output: output ?? null });
 }
 
-export async function importPack(file: string): Promise<Identity> {
-  return await invoke<Identity>("import_pack", { file });
+export function previewPack(file: string) {
+  return invoke<{ token: string; id: string; name: string; files: number; required: number; conflict: boolean }>(
+    "preview_pack", { file },
+  );
 }
 
-export async function exportAllData(archive: string): Promise<{ archive: string; files: number }> {
+export function importPack(file: string, token: string) {
+  return invoke<Identity>("import_pack", { file, token });
+}
+
+export async function exportAllData(archive: string): Promise<{ archive: string; files: number; profiles: number }> {
   return await invoke("export_all_data", { archive });
 }
 
-export async function importAllData(archive: string): Promise<{ archive: string; files: number; data: string }> {
-  return await invoke("import_all_data", { archive });
+export type RestorePlan = {
+  token: string; files: number; replace: number; add: number; skipped: number;
+  profiles: string[]; conflicts: string[]; required: number;
+};
+
+export function previewRestore(archive: string) {
+  return invoke<RestorePlan>("preview_restore", { archive });
+}
+
+export async function importAllData(archive: string, token: string): Promise<{ archive: string; files: number; data: string }> {
+  return await invoke("import_all_data", { archive, token });
 }
 
 export async function dataOverview(): Promise<DataOverview> {
@@ -286,17 +309,32 @@ export async function importCookies(id: string, input: string): Promise<{ id: st
   return await invoke("import_cookies", { id, input });
 }
 
-export async function rebuildIdentity(id: string, os: string, country: string): Promise<Identity> {
-  return await invoke<Identity>("rebuild_identity", { id, os, country });
+export async function rebuildIdentity(id: string, req: EditRequest): Promise<Identity> {
+  return await invoke<Identity>("rebuild_identity", { id, os: req.os ?? "", country: req.country ?? "", req });
 }
 
 export async function cloneIdentity(id: string, name: string): Promise<Identity> {
   return await invoke<Identity>("clone_identity", { id, name });
 }
 
-export async function deleteIdentity(id: string, purge: boolean): Promise<void> {
-  await invoke("delete_identity", { id, purge });
+export async function deleteIdentity(id: string, purge: boolean) {
+  return invoke<{ deleted: string; purged: boolean; key?: string }>("delete_identity", { id, purge });
 }
+
+export interface RecoveryEntry {
+  kind: "trash" | "snapshot" | "legacy";
+  key: string;
+  id: string;
+  name: string;
+  path: string;
+  stamp: string;
+  valid: boolean;
+  conflict: boolean;
+}
+export const recoveryList = () => invoke<RecoveryEntry[]>("recovery_list");
+export const restoreEntry = ({ kind, key }: Pick<RecoveryEntry, "kind" | "key">, asCopy: boolean, archive?: string) =>
+  invoke<Identity>("recovery_restore", { kind, key, asCopy, archive: archive ?? null });
+export const purgeEntry = ({ kind, key }: RecoveryEntry) => invoke("recovery_purge", { kind, key });
 
 export async function launchIdentity(id: string): Promise<void> {
   await invoke("launch_identity", { id });
@@ -322,8 +360,18 @@ export async function proxyNodes(source: string): Promise<{ source: string; node
   return await invoke("proxy_nodes", { source });
 }
 
-export async function proxyImport(kind: "file" | "url" | "text", value: string, name = "", label = ""): Promise<ImportedSubscription> {
-  return await invoke<ImportedSubscription>("proxy_import", { kind, value, name, label });
+export interface SourceConflict {
+  conflict: true;
+  name: string;
+  label: string;
+  remote: boolean;
+  revision: string;
+  count: number;
+}
+
+export async function proxyImport(kind: "file" | "url" | "text", value: string, name = "", label = "",
+  conflict: "ask" | "copy" | "replace" = "ask", expected = ""): Promise<ImportedSubscription | SourceConflict> {
+  return await invoke("proxy_import", { kind, value, name, label, conflict, expected });
 }
 
 export async function proxyRename(source: string, label: string): Promise<{ name: string; label: string }> {
@@ -417,7 +465,8 @@ export interface UpdateStatus {
 }
 
 export const checkUpdate = () => invoke<UpdateInfo>("check_update");
-export const downloadUpdate = () => invoke<string>("download_update");
+export const updateStartup = () => invoke<{ message: string; path?: string } | null>("update_startup");
+export const downloadUpdate = (expected: string) => invoke<string>("download_update", { expected });
 export const updateStatus = () => invoke<UpdateStatus>("update_status");
 export const cancelUpdate = () => invoke<void>("cancel_update");
-export const installUpdate = () => invoke<void>("install_update");
+export const installUpdate = (expected: string) => invoke<void>("install_update", { expected });

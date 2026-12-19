@@ -1,16 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { revealPath } from "./api";
 
-export async function copyText(text: string): Promise<void> {
+export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
+    return true;
   } catch {
     const area = document.createElement("textarea");
-    area.value = text;
-    document.body.appendChild(area);
-    area.select();
-    document.execCommand("copy");
-    area.remove();
+    const focused = document.activeElement;
+    try {
+      area.value = text;
+      area.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+      (document.querySelector("dialog[open]") ?? document.body).appendChild(area);
+      area.select();
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      area.remove();
+      if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -76,6 +85,7 @@ function TopDialog({ label, onCancel, children }: { label: string; onCancel: () 
   useEffect(() => {
     const el = ref.current!;
     el.showModal();
+    el.querySelector<HTMLButtonElement>("[data-safe-focus]")?.focus({ preventScroll: true });
     return () => el.close();
   }, []);
 
@@ -106,7 +116,11 @@ export function MessageDialog({
 
   async function handleCopy() {
     if (!options.filePath) return;
-    await copyText(options.filePath);
+    setRevealError(null);
+    if (!(await copyText(options.filePath))) {
+      setRevealError("复制失败，请选中路径手动复制");
+      return;
+    }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
   }
@@ -179,13 +193,13 @@ export function ConfirmDialog({
         </div>
       </div>
       <div className="dialog-footer">
-        <button type="button" className="secondary" onClick={() => onResult({ confirmed: false, checked: false })}>
+        <button type="button" className="secondary" data-safe-focus={options.danger || undefined} onClick={() => onResult({ confirmed: false, checked: false })}>
           {options.cancelLabel ?? "取消"}
         </button>
         <button
           type="button"
           className={options.danger ? "primary danger-primary" : "primary"}
-          autoFocus
+          autoFocus={!options.danger}
           onClick={() => onResult({ confirmed: true, checked })}
         >
           {options.confirmLabel ?? "确定"}
@@ -216,7 +230,9 @@ export function PromptDialog({
 
   return (
     <TopDialog label={options.title} onCancel={() => onResult(null)}>
-      <form onSubmit={submit}>
+      <form onSubmit={submit} onKeyDown={(e) => {
+        if (e.key === "Enter" && e.nativeEvent.isComposing) e.preventDefault();
+      }}>
         <div className="dialog-prompt-head">
           <h3>{options.title}</h3>
           {options.description && <p className="dialog-text">{options.description}</p>}

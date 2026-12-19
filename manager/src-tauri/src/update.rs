@@ -111,7 +111,7 @@ fn parse_release_for(
         local_engine_id
             .filter(|eid| eid.len() >= 12)
             .and_then(|eid| {
-                let suffix = format!("-e{}-patch.zip", &eid[..12].to_ascii_lowercase());
+                let suffix = format!("-e{}-patch.zip", eid[..12].to_ascii_lowercase());
                 assets.iter().find(|asset| {
                     asset["name"].as_str().unwrap_or("").to_ascii_lowercase().ends_with(&suffix)
                 })
@@ -156,7 +156,7 @@ fn parse_release(release: &serde_json::Value, current: &str) -> Result<UpdateInf
 pub fn check(root: &Path) -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION");
     let endpoint = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let settings = super::runtime::download_settings(root);
+    let settings = super::runtime::download_settings(root)?;
     let mut attempts = Vec::new();
     if !settings.proxy.trim().is_empty() { attempts.push((settings.proxy, false)); }
     if let Some(proxy) = task::system_proxy_url() { attempts.push((proxy, false)); }
@@ -230,15 +230,15 @@ fn verify_artifact(path: &Path, size: u64, expected: &str, require_mz: bool) -> 
     Ok(())
 }
 
-pub fn download(root: &Path) -> Result<String, String> {
+pub fn download(root: &Path, expected: &str) -> Result<String, String> {
     let info = RELEASE.lock().unwrap().clone().ok_or("请先检查更新")?;
     if !info.available { return Err("当前已是最新版本".into()); }
-    *DOWNLOADED.lock().unwrap() = None;
-    let result = TASK.run("更新下载正在进行", "正在准备下载", info.size, "更新包下载完成", || {
-        fetch(root, &info)
-    });
-    if let Ok(path) = &result { *DOWNLOADED.lock().unwrap() = Some((PathBuf::from(path), info)); }
-    result
+    if expected != info.sha256 { return Err("可用的更新包已经变化，请重新检查更新".into()); }
+    TASK.run("更新下载正在进行", "正在准备下载", info.size, "更新包下载完成", || {
+        let path = fetch(root, &info)?;
+        *DOWNLOADED.lock().unwrap() = Some((PathBuf::from(&path), info));
+        Ok(path)
+    })
 }
 
 fn fetch(root: &Path, info: &UpdateInfo) -> Result<String, String> {
@@ -249,7 +249,7 @@ fn fetch(root: &Path, info: &UpdateInfo) -> Result<String, String> {
     if verify_artifact(&target, info.size, &info.sha256, !is_patch).is_ok() {
         return Ok(target.to_string_lossy().into_owned());
     }
-    let settings = super::runtime::download_settings(root);
+    let settings = super::runtime::download_settings(root)?;
     let mut routes: Vec<crate::downloader::Route> = Vec::new();
     if !settings.proxy.trim().is_empty() {
         routes.push(crate::downloader::Route {
@@ -347,8 +347,9 @@ fn attempt(target: &Path, url: &str, proxy: &str, direct: bool, size: u64, expec
 ///   extract `cacer-updater.exe` from the verified archive into `%TEMP%`, and spawn it
 ///   to overwrite app files in-place and relaunch Cacer without uninstalling/reinstalling.
 /// - For full `-setup.exe`: launch the NSIS installer with `/UPDATE`.
-pub fn install(root: &Path) -> Result<PathBuf, String> {
+pub fn install(root: &Path, expected: &str) -> Result<PathBuf, String> {
     let (recorded, info) = DOWNLOADED.lock().unwrap().clone().ok_or("请先下载更新包")?;
+    if expected != info.sha256 { return Err("待安装版本已变化，请重新检查更新".into()); }
     let directory = updates_dir(root).canonicalize().map_err(|_| "更新缓存目录不存在".to_string())?;
     let path = recorded.canonicalize().map_err(|_| "更新包已被移除，请重新下载".to_string())?;
     if !path.starts_with(&directory) || !path.is_file() {
@@ -394,6 +395,10 @@ pub fn install(root: &Path) -> Result<PathBuf, String> {
                 &root.to_string_lossy(),
                 "--patch",
                 &path.to_string_lossy(),
+                "--sha256",
+                &info.sha256,
+                "--data-root",
+                &super::storage_root(root).to_string_lossy(),
                 "--launch",
                 &launch_exe.to_string_lossy(),
             ])
@@ -473,7 +478,7 @@ mod tests {
         let info = UpdateInfo {
             current: "0.1.0".into(), latest: "0.2.0".into(), notes: "".into(),
             name: "test-setup.exe".into(), url: "".into(), size: 6,
-            sha256: expected, available: true, kind: "installer".into(),
+            sha256: expected.clone(), available: true, kind: "installer".into(),
         };
         let root = directory.join("project");
         fs::create_dir_all(root.join("core")).unwrap();
@@ -483,7 +488,8 @@ mod tests {
         let cached = updates.join("test-setup.exe");
         fs::copy(&target, &cached).unwrap();
         *DOWNLOADED.lock().unwrap() = Some((cached, info));
-        assert!(install(&root).unwrap_err().contains("SHA256"));
+        assert!(install(&root, "another").unwrap_err().contains("版本已变化"));
+        assert!(install(&root, &expected).unwrap_err().contains("SHA256"));
         *DOWNLOADED.lock().unwrap() = None;
         fs::remove_dir_all(directory).unwrap();
     }

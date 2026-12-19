@@ -17,9 +17,8 @@ tunnel browser sessions through individual nodes.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-
 import base64
+import hashlib
 import json
 import os
 import re
@@ -36,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .fsutil import write_text_atomic
+from .fsutil import file_lock, write_bytes_atomic, write_text_atomic
 
 SETTINGS_FILE = "settings.json"
 SUBSCRIPTIONS_DIR = "subscriptions"
@@ -66,50 +65,87 @@ def _urls_path(root: Path) -> Path:
     return subscriptions_dir(root) / URLS_FILE
 
 
-def load_urls(root: Path) -> Dict[str, str]:
-    path = _urls_path(root)
-    if not path.is_file():
-        return {}
+def _read_index(path: Path) -> Dict[str, str]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(key): str(value) for key, value in data.items() if str(value).strip()}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取订阅索引 {path.name}，已保留原文件") from exc
+    if not isinstance(data, dict) or any(not isinstance(v, str) for v in data.values()):
+        raise ValueError(f"订阅索引 {path.name} 格式不正确，已保留原文件")
+    return data
+
+
+def load_urls(root: Path) -> Dict[str, str]:
+    return _read_index(_urls_path(root))
 
 
 def _save_urls(root: Path, urls: Dict[str, str]) -> None:
-    try:
-        write_text_atomic(
-            _urls_path(root),
-            json.dumps(urls, ensure_ascii=False, indent=2),
-        )
-    except OSError:
-        pass
+    write_text_atomic(_urls_path(root), json.dumps(urls, ensure_ascii=False, indent=2))
 
 
 def load_labels(root: Path) -> Dict[str, str]:
-    path = _labels_path(root)
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(key): str(value) for key, value in data.items() if str(value).strip()}
+    return _read_index(_labels_path(root))
 
 
 def _save_labels(root: Path, labels: Dict[str, str]) -> None:
+    write_text_atomic(_labels_path(root), json.dumps(labels, ensure_ascii=False, indent=2))
+
+
+def _source_path(root: Path, name: str) -> Path:
+    path = subscriptions_dir(root) / Path(name).name
+    if path.name != name or path.suffix.lower() not in (".yaml", ".yml") or path.is_symlink():
+        raise ValueError("订阅名称无效")
+    return path
+
+
+def _revision(path: Path, labels: dict, urls: dict) -> str:
+    # Includes the source type and alias: an in-flight refresh must not undo a
+    # rename, a replacement by a file, or an intervening delete and reimport.
+    stat = path.stat()
+    digest = hashlib.sha256(path.read_bytes())
+    digest.update(repr((path.name, stat.st_ino, stat.st_mtime_ns,
+                        labels.get(path.name), urls.get(path.name))).encode())
+    return digest.hexdigest()
+
+
+def _commit_source(root: Path, path: Path, text: Optional[str], label: str, url: str) -> None:
+    labels, urls = load_labels(root), load_urls(root)
+    previous = {p: p.read_bytes() if p.exists() else None
+                for p in (_labels_path(root), _urls_path(root))}
+    written = []
     try:
-        write_text_atomic(
-            _labels_path(root),
-            json.dumps(labels, ensure_ascii=False, indent=2),
-        )
-    except OSError:
-        pass
+        for values, value, index, save in (
+            (labels, label, _labels_path(root), _save_labels),
+            (urls, url, _urls_path(root), _save_urls),
+        ):
+            if values.get(path.name) == (value or None):
+                continue
+            if value:
+                values[path.name] = value
+            else:
+                values.pop(path.name, None)
+            save(root, values)
+            written.append(index)
+        if text is None:
+            path.unlink()
+        else:
+            write_text_atomic(path, text)
+    except BaseException as error:
+        failures = []
+        for index in reversed(written):
+            try:
+                original = previous[index]
+                if original is None:
+                    index.unlink(missing_ok=True)
+                else:
+                    write_bytes_atomic(index, original)
+            except OSError:
+                failures.append(index.name)
+        if failures:
+            raise RuntimeError("订阅索引回滚未完成，请检查 " + "、".join(failures)) from error
+        raise
 
 
 def rename_source(root: Path, name: str, label: str) -> Dict[str, Any]:
@@ -118,8 +154,8 @@ def rename_source(root: Path, name: str, label: str) -> Dict[str, Any]:
     Identities reference subscriptions by file name, so the alias must live
     beside the file instead of replacing it.
     """
-    file_name = Path(name).name
-    path = subscriptions_dir(root) / file_name
+    path = _source_path(root, name)
+    file_name = path.name
     if not path.is_file():
         raise ValueError(f"订阅不存在：{name}")
     labels = load_labels(root)
@@ -141,13 +177,15 @@ def _settings_path(root: Path) -> Path:
 
 def load_settings(root: Path) -> Dict[str, Any]:
     path = _settings_path(root)
-    if not path.is_file():
-        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as exc:
+        raise ValueError("无法读取设置文件，已保留原文件") from exc
+    if not isinstance(data, dict):
+        raise ValueError("设置格式不正确，已保留原文件")
+    return data
 
 
 def save_settings(root: Path, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -629,6 +667,9 @@ def import_subscription(
     name: Optional[str] = None,
     label: Optional[str] = None,
     commit_lock=None,
+    conflict: str = "copy",
+    expected: str = "",
+    refreshing: bool = False,
 ) -> Dict[str, Any]:
     """kind: file | url | text. Returns the stored subscription summary."""
     value = (value or "").strip()
@@ -661,23 +702,46 @@ def import_subscription(
     if not nodes:
         raise ValueError("该配置中没有可用的代理节点")
 
-    file_name = _sanitize_name(name or default_name)
+    if conflict not in {"copy", "ask", "skip", "replace"}:
+        raise ValueError("未知的同名配置处理方式")
+    file_name = name if refreshing else _sanitize_name(name or default_name)
     if not file_name.lower().endswith((".yaml", ".yml")):
         file_name += ".yaml"
-    target = subscriptions_dir(root) / file_name
-    yaml = _yaml()
+    if hasattr(os.path, "isreserved") and os.path.isreserved(file_name):
+        file_name = "_" + file_name
     label_text = (label or "").strip()
-    serialized = yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
-    with commit_lock or nullcontext():
-        write_text_atomic(target, serialized)
-        if label_text:
-            labels = load_labels(root)
-            labels[file_name] = label_text
-            _save_labels(root, labels)
-        if kind == "url":
-            urls = load_urls(root)
-            urls[file_name] = value
-            _save_urls(root, urls)
+    serialized = _yaml().safe_dump(config, allow_unicode=True, sort_keys=False)
+    with commit_lock or file_lock(Path(root) / ".shadowfox.lock"):
+        folder = subscriptions_dir(root)
+        occupied = {p.name.casefold(): p.name for p in folder.iterdir()}
+        labels, urls = load_labels(root), load_urls(root)
+        actual = occupied.get(file_name.casefold())
+        if actual is None and conflict == "replace":
+            raise ValueError("原订阅已移除，请重新核对")
+        if actual:
+            existing = _source_path(root, actual)
+            if not existing.is_file():
+                raise ValueError("同名订阅文件不可用")
+            revision = _revision(existing, labels, urls)
+            if conflict == "ask":
+                return {"conflict": True, "name": actual, "label": labels.get(actual, existing.stem),
+                        "revision": revision, "remote": bool(urls.get(actual)), "count": len(nodes)}
+            if conflict == "skip":
+                return {"skipped": True, "name": actual}
+            if conflict == "replace":
+                if expected != revision:
+                    raise ValueError("订阅在确认期间已变化，请重新核对")
+                file_name = actual
+            else:
+                stem, ext = existing.stem, existing.suffix
+                number = 2
+                while f"{stem}-{number}{ext}".casefold() in occupied:
+                    number += 1
+                file_name = f"{stem}-{number}{ext}"
+                if label_text and label_text in labels.values():
+                    label_text = f"{label_text} ({number})"
+        target = _source_path(root, file_name)
+        _commit_source(root, target, serialized, label_text, value if kind == "url" else "")
     return {
         "name": file_name,
         "label": label_text or Path(file_name).stem,
@@ -691,22 +755,18 @@ def import_subscription(
 
 def refresh_source(root: Path, name: str, *, commit_lock=None) -> Dict[str, Any]:
     """Re-fetch a URL-imported subscription in place, keeping its filename and label."""
-    file_name = Path(name).name
-    path = subscriptions_dir(root) / file_name
-    if not path.is_file():
-        raise ValueError(f"订阅不存在：{name}")
-    urls = load_urls(root)
-    url = (urls.get(file_name) or "").strip()
-    if not url:
-        raise ValueError("该订阅是本地文件导入的，没有可更新的订阅链接")
-    labels = load_labels(root)
+    with file_lock(Path(root) / ".shadowfox.lock"):
+        path = _source_path(root, name)
+        if not path.is_file():
+            raise ValueError(f"订阅不存在：{name}")
+        urls, labels = load_urls(root), load_labels(root)
+        url = (urls.get(name) or "").strip()
+        if not url:
+            raise ValueError("该订阅是本地文件导入的，没有可更新的订阅链接")
+        revision = _revision(path, labels, urls)
     return import_subscription(
-        root,
-        kind="url",
-        value=url,
-        name=file_name,
-        label=labels.get(file_name, ""),
-        commit_lock=commit_lock,
+        root, kind="url", value=url, name=name, label=labels.get(name, ""),
+        conflict="replace", expected=revision, refreshing=True, commit_lock=commit_lock,
     )
 
 
@@ -741,23 +801,17 @@ def list_sources(root: Path) -> List[Dict[str, Any]]:
 
 
 def load_source(root: Path, name: str) -> Dict[str, Any]:
-    path = subscriptions_dir(root) / Path(name).name
+    path = _source_path(root, name)
     if not path.is_file():
         raise ValueError(f"订阅不存在：{name}")
     return parse_config_text(path.read_text(encoding="utf-8"))
 
 
 def delete_source(root: Path, name: str) -> Dict[str, Any]:
-    path = subscriptions_dir(root) / Path(name).name
+    path = _source_path(root, name)
     if not path.is_file():
         raise ValueError(f"订阅不存在：{name}")
-    path.unlink()
-    labels = load_labels(root)
-    if labels.pop(path.name, None) is not None:
-        _save_labels(root, labels)
-    urls = load_urls(root)
-    if urls.pop(path.name, None) is not None:
-        _save_urls(root, urls)
+    _commit_source(root, path, None, "", "")
     return {"deleted": path.name}
 
 

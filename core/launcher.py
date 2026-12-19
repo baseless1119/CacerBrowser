@@ -184,13 +184,16 @@ def ensure_engine_chrome_css(marker: Optional[str] = None) -> bool:
         css_path = Path(get_path("chrome.css"))
         if not css_path.is_file():
             return False
-        text = css_path.read_text(encoding="utf-8", errors="replace")
+        from .fsutil import write_text_atomic
+        original = text = css_path.read_text(encoding="utf-8", errors="replace")
         marker_pos = text.find(ENGINE_CSS_MARKER)
         if marker_pos != -1:
             text = text[:marker_pos].rstrip()
-        css_path.write_text(
-            text + "\n\n" + ENGINE_CSS_MARKER + "\n" + userchrome_css(marker),
-            encoding="utf-8")
+        # Multiple windows share this file. Never let the last launch replace
+        # a different environment's name or network label.
+        updated = text + "\n\n" + ENGINE_CSS_MARKER + "\n" + userchrome_css()
+        if original != updated:
+            write_text_atomic(css_path, updated)
         return True
     except Exception:
         log.debug("engine chrome.css update skipped", exc_info=True)
@@ -499,12 +502,9 @@ def build_launch_options(
     # it never touches the stored fingerprint, cookies or cache. The engine's
     # bundled uBlock is part of the mirror, so its default temporary copy is
     # always excluded to avoid loading it twice.
-    try:
-        from .extensions import sync_profile_extensions
-        sync_profile_extensions(
-            options["user_data_dir"], profiles_dir, identity.disabled_extensions)
-    except Exception:
-        log.debug("extension sync skipped", exc_info=True)
+    from .extensions import sync_profile_extensions
+    sync_profile_extensions(
+        options["user_data_dir"], profiles_dir, identity.disabled_extensions)
     try:
         from camoufox import DefaultAddons
         options["exclude_addons"] = [DefaultAddons.UBO]
@@ -515,7 +515,7 @@ def build_launch_options(
     # re-applied automatically after engine updates).
     from .branding import ensure_browser_branding
     ensure_browser_branding()
-    ensure_engine_chrome_css(marker_label)
+    ensure_engine_chrome_css()
     ensure_password_manager()
 
     # Must run before Camoufox() calls launch_options(), otherwise the headed

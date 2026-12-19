@@ -42,6 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -61,16 +62,39 @@ jobs:
         run: |
           python -m pip install -r requirements-runtime.txt pytest fonttools==4.60.1
           if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed' }
+          . ./checks/test-environment.ps1
           python -m pytest checks -q -p no:cacheprovider
           if ($LASTEXITCODE -ne 0) { throw 'Backend checks failed' }
           python -m py_compile tools/package_patch.py tools/release.py
           if ($LASTEXITCODE -ne 0) { throw 'Release helper syntax check failed' }
 
+      - name: Exercise the built manager with synthetic data in Edge
+        run: |
+          . ./checks/test-environment.ps1
+          python checks/desktop_ui.py manager/dist --out "$env:RUNNER_TEMP/ui-results"
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop interaction checks failed' }
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: synthetic-ui-results
+          path: ${{ runner.temp }}/ui-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Check Rust binaries and unit tests
         run: |
+          . ./checks/test-environment.ps1
           # Tauri's build script expects bundled resource directories to exist.
           New-Item -ItemType Directory -Force manager/src-tauri/resources/core, manager/src-tauri/resources/runtime | Out-Null
-          cargo test --manifest-path manager/src-tauri/Cargo.toml --lib -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Rust unit tests failed' }
-          cargo check --manifest-path manager/src-tauri/Cargo.toml --bins
+          $manifest = 'manager/src-tauri/Cargo.toml'
+          cargo check --locked --manifest-path $manifest --bins
           if ($LASTEXITCODE -ne 0) { throw 'Rust binary compilation check failed' }
+          cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Rust lint checks failed' }
+          foreach ($threads in 1, 8) {
+            cargo test --locked --manifest-path $manifest --all-targets -- --test-threads=$threads
+            if ($LASTEXITCODE -ne 0) { throw "Rust tests failed ($threads threads)" }
+          }
+          cargo test --locked --manifest-path $manifest --lib cross_language_locks -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'Python and Rust lock interop failed' }

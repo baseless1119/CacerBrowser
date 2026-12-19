@@ -1,13 +1,14 @@
 //! Unified high-speed downloader shared by runtime/font installation and self-updates.
 //!
-//! Features (zero extra crate dependencies):
+//! Features:
 //! - Concurrent route racing (`HEAD` probe across proxies & mirrors, remembers fastest working route)
 //! - Multi-threaded HTTP `Range` chunked downloads (4–6 workers, 2 MB chunks) with single-stream fallback
 //! - Chunk-level resume across cancellations / transient network drops (`.partial` + `.partial.meta`)
 //! - Slow-route circuit breaker (switches route if speed stalls < 30 KB/s for 10s, keeping completed chunks)
-//! - Instant `< 100ms` cancellation via `JoinHandle::abort()`
+//! - Cooperative cancellation that joins all writers before allowing retry
 //! - Full-file SHA256 (+ optional `MZ` magic) verification before atomic rename
 use crate::task::TaskControl;
+use tokio::task::JoinSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -233,7 +234,29 @@ fn rank_probed_routes(routes: &[Route], outcomes: &[ProbeOutcome], last_good: Op
     ordered
 }
 
-async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> Result<Vec<(usize, bool)>, String> {
+// HEAD has an empty response body, so its body size hint can be zero even
+// when the actual resource size is advertised in Content-Length.
+fn head_length(response: &reqwest::Response) -> Option<u64> {
+    response.headers().get(reqwest::header::CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
+}
+
+const POLL: Duration = Duration::from_millis(40);
+
+async fn until_cancelled<T>(
+    task: &TaskControl,
+    cancel_msg: &str,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    let mut future = std::pin::pin!(future);
+    loop {
+        task.cancelled(cancel_msg)?;
+        if let Ok(value) = tokio::time::timeout(POLL, future.as_mut()).await {
+            return Ok(value);
+        }
+    }
+}
+
+async fn race_routes(task: &TaskControl, cancel_msg: &str, routes: &[Route], expected_size: u64, user_agent: &str) -> Result<Vec<(usize, bool)>, String> {
     if routes.len() <= 1 {
         if routes.is_empty() { return Ok(Vec::new()); }
         if expected_size < MIN_RANGED_SIZE {
@@ -241,7 +264,7 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
         }
         let r = &routes[0];
         let supports_range = match build_client(&r.proxy, r.direct, user_agent, 5, 5, 8) {
-            Ok(client) => match client.head(&r.url).send().await {
+            Ok(client) => match until_cancelled(task, cancel_msg, client.head(&r.url).send()).await? {
                 Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND && r.is_origin => {
                     return Err("HTTP 404 Not Found".into());
                 }
@@ -250,7 +273,7 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_ascii_lowercase().contains("bytes"))
                         .unwrap_or(false);
-                    let len_ok = expected_size == 0 || resp.content_length().is_none_or(|l| l == expected_size);
+                    let len_ok = expected_size == 0 || head_length(&resp).is_none_or(|l| l == expected_size);
                     accept && len_ok
                 }
                 _ => false,
@@ -260,13 +283,11 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
         return Ok(vec![(0, supports_range)]);
     }
 
-    let (probe_tx, probe_rx) = std::sync::mpsc::channel::<ProbeOutcome>();
-    let mut handles = Vec::with_capacity(routes.len());
+    let mut handles = JoinSet::new();
     for (index, route) in routes.iter().enumerate() {
         let route = route.clone();
         let ua = user_agent.to_string();
-        let tx = probe_tx.clone();
-        handles.push(tauri::async_runtime::spawn(async move {
+        handles.spawn(async move {
             let started = Instant::now();
             let outcome = match build_client(&route.proxy, route.direct, &ua, 4, 4, 5) {
                 Ok(client) => match client.head(&route.url).send().await {
@@ -274,9 +295,8 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
                         let status = resp.status();
                         if status == reqwest::StatusCode::NOT_FOUND {
                             ProbeOutcome { index, ok: false, not_found: true, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 }
-                        } else if !status.is_success() {
-                            ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 }
-                        } else if expected_size > 0 && resp.content_length().is_some_and(|l| l != expected_size) {
+                        } else if !status.is_success()
+                            || (expected_size > 0 && head_length(&resp).is_some_and(|l| l != expected_size)) {
                             ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: started.elapsed().as_millis() as u64 }
                         } else {
                             let supports_range = resp.headers().get(reqwest::header::ACCEPT_RANGES)
@@ -290,10 +310,9 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
                 },
                 Err(_) => ProbeOutcome { index, ok: false, not_found: false, supports_range: false, latency_ms: 99999 },
             };
-            let _ = tx.send(outcome);
-        }));
+            outcome
+        });
     }
-    drop(probe_tx);
 
     // Early-return race: never stall 5–7s waiting for dead mirrors once fast
     // Range-capable route(s) have already answered.
@@ -309,12 +328,13 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
         let wait = if let Some(t) = first_ok_at {
             let grace = Duration::from_millis(450);
             if t.elapsed() >= grace { break; }
-            grace - t.elapsed()
+            grace.saturating_sub(t.elapsed())
         } else {
             Duration::from_millis(80)
         };
-        match probe_rx.recv_timeout(wait) {
-            Ok(o) => {
+        if task.is_cancelled() || handles.is_empty() { break; }
+        match tokio::time::timeout(wait.min(POLL), handles.join_next()).await {
+            Ok(Some(Ok(o))) => {
                 let is_priority_winner = o.ok
                     && (routes[o.index].explicit_proxy
                         || last_good.as_deref() == Some(routes[o.index].key.as_str()));
@@ -327,17 +347,12 @@ async fn race_routes(routes: &[Route], expected_size: u64, user_agent: &str) -> 
                     break;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if first_ok_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(450)) {
-                    break;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(None) => break,
+            _ => continue,
         }
     }
-    for h in handles {
-        h.abort();
-    }
+    handles.shutdown().await;
+    task.cancelled(cancel_msg)?;
 
     let origin_404 = outcomes.iter().any(|o| o.not_found && routes[o.index].is_origin);
     let total_404 = outcomes.iter().filter(|o| o.not_found).count();
@@ -354,15 +369,15 @@ async fn download_ranged(
     partial: PathBuf,
     meta: PathBuf,
     route_pool: Vec<Route>,
-    expected_size: u64,
-    expected_sha: String,
+    spec: &FetchSpec<'_>,
     label: String,
-    user_agent: String,
-    cancel_msg: String,
 ) -> Result<(), String> {
+    let expected_size = spec.expected_size;
+    let expected_sha = spec.expected_sha256.to_owned();
+    let cancel_msg = spec.cancel_msg.to_owned();
     let mut clients = Vec::with_capacity(route_pool.len());
     for r in &route_pool {
-        if let Ok(c) = build_client(&r.proxy, r.direct, &user_agent, 8, 20, 7200) {
+        if let Ok(c) = build_client(&r.proxy, r.direct, spec.user_agent, 8, 20, 7200) {
             clients.push((c, r.url.clone()));
         }
     }
@@ -416,48 +431,7 @@ async fn download_ranged(
 
     task.progress(&format!("{label} · {worker_count} 线程连接中…"), resumed_bytes, expected_size);
 
-    // Slow-route watchdog + smooth progress ticker
-    let wd_abort = abort_flag.clone();
-    let wd_err = first_error.clone();
-    let wd_dl = downloaded.clone();
-    let wd_session = session_bytes.clone();
-    let wd_label = label.clone();
-    let watchdog = tauri::async_runtime::spawn(async move {
-        let mut last_window_bytes = 0u64;
-        let mut last_window_at = Instant::now();
-        loop {
-            if wd_abort.load(Ordering::Relaxed) || task.is_cancelled() {
-                break;
-            }
-            let cur_total = wd_dl.load(Ordering::Relaxed);
-            let cur_session = wd_session.load(Ordering::Relaxed);
-            let elapsed = started.elapsed().as_secs_f64();
-            if elapsed >= 0.4 && cur_session > 0 {
-                let speed = format_speed(cur_session as f64 / elapsed);
-                task.progress(&format!("{wd_label} · {worker_count} 线程 · {speed}"), cur_total, expected_size);
-            }
-            if started.elapsed() >= Duration::from_secs(SLOW_WARMUP_SECS)
-                && last_window_at.elapsed() >= Duration::from_secs(SLOW_WINDOW_SECS)
-            {
-                let delta = cur_session.saturating_sub(last_window_bytes);
-                let rate = delta / SLOW_WINDOW_SECS.max(1);
-                if rate < SLOW_FLOOR_BYTES_PER_SEC {
-                    let mut guard = wd_err.lock().unwrap();
-                    if guard.is_none() {
-                        *guard = Some(format!("线路速度过慢（{}），切换下一条线路", format_speed(rate as f64)));
-                    }
-                    wd_abort.store(true, Ordering::Relaxed);
-                    break;
-                }
-                last_window_bytes = cur_session;
-                last_window_at = Instant::now();
-            }
-            let _ = std::thread::Builder::new(); // no-op; yield via tokio timer below
-            tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(250))).await.ok();
-        }
-    });
-
-    let mut workers = Vec::with_capacity(worker_count);
+    let mut workers = JoinSet::new();
     for worker_id in 0..worker_count {
         let clients = clients.clone();
         let queue = queue.clone();
@@ -472,7 +446,7 @@ async fn download_ranged(
         let expected_sha = expected_sha.clone();
         let cancel_msg = cancel_msg.clone();
 
-        workers.push(tauri::async_runtime::spawn(async move {
+        workers.spawn(async move {
             loop {
                 if abort_flag.load(Ordering::Relaxed) || task.is_cancelled() {
                     break;
@@ -493,6 +467,7 @@ async fn download_ranged(
                         return;
                     }
                     let (client, url) = &clients[(worker_id + retry) % clients.len()];
+                    let mut chunk_added = 0u64;
                     let res = async {
                         let resp = client.get(url).header(reqwest::header::RANGE, &range_header).send().await
                             .map_err(|e| format!("分片请求失败：{e}"))?;
@@ -504,7 +479,6 @@ async fn download_ranged(
                         }
                         let mut resp = resp;
                         let mut buf = Vec::with_capacity(expected_len);
-                        let mut chunk_added = 0u64;
                         while let Some(part) = resp.chunk().await.map_err(|e| format!("分片读取中断：{e}"))? {
                             if abort_flag.load(Ordering::Relaxed) || task.is_cancelled() {
                                 return Err(cancel_msg.clone());
@@ -519,10 +493,9 @@ async fn download_ranged(
                             session_bytes.fetch_add(len, Ordering::Relaxed);
                         }
                         if buf.len() != expected_len {
-                            downloaded.fetch_sub(chunk_added, Ordering::Relaxed);
-                            session_bytes.fetch_sub(chunk_added, Ordering::Relaxed);
                             return Err(format!("分片长度不完整（{}/{expected_len}）", buf.len()));
                         }
+                        task.cancelled(&cancel_msg)?;
                         write_at_offset(&file, start, &buf).map_err(|e| format!("写入分片失败：{e}"))?;
                         Ok(())
                     }.await;
@@ -536,6 +509,8 @@ async fn download_ranged(
                             break;
                         }
                         Err(err) => {
+                            downloaded.fetch_sub(chunk_added, Ordering::Relaxed);
+                            session_bytes.fetch_sub(chunk_added, Ordering::Relaxed);
                             last_err = err;
                             if last_err.starts_with("HTTP 404") || (clients.len() == 1 && last_err.contains("不支持分片")) || retry + 1 >= max_retries {
                                 break;
@@ -552,14 +527,41 @@ async fn download_ranged(
                     break;
                 }
             }
-        }));
+        });
     }
 
-    for w in workers {
-        let _ = w.await;
+    // The owner is also the progress ticker. On cancellation, drain every
+    // worker before returning control to TaskControl and allowing a retry.
+    let mut last_window_bytes = 0u64;
+    let mut last_window_at = Instant::now();
+    let mut last_progress = Instant::now();
+    while !workers.is_empty() {
+        if task.is_cancelled() || abort_flag.load(Ordering::Relaxed) { break; }
+        if let Ok(Some(Err(err))) = tokio::time::timeout(POLL, workers.join_next()).await {
+            first_error.lock().unwrap().get_or_insert_with(|| format!("分片任务已中断：{err}"));
+            break;
+        }
+        let cur_session = session_bytes.load(Ordering::Relaxed);
+        if last_progress.elapsed() >= Duration::from_millis(250) && cur_session > 0 {
+            let speed = format_speed(cur_session as f64 / started.elapsed().as_secs_f64());
+            task.progress(&format!("{label} · {worker_count} 线程 · {speed}"),
+                          downloaded.load(Ordering::Relaxed), expected_size);
+            last_progress = Instant::now();
+        }
+        if last_window_at.elapsed() >= Duration::from_secs(SLOW_WINDOW_SECS) {
+            let delta = cur_session.saturating_sub(last_window_bytes);
+            let rate = delta / SLOW_WINDOW_SECS.max(1);
+            if rate < SLOW_FLOOR_BYTES_PER_SEC {
+                first_error.lock().unwrap().get_or_insert_with(||
+                    format!("线路速度过慢（{}），切换下一条线路", format_speed(rate as f64)));
+                break;
+            }
+            last_window_bytes = cur_session;
+            last_window_at = Instant::now();
+        }
     }
     abort_flag.store(true, Ordering::Relaxed);
-    watchdog.abort();
+    workers.shutdown().await;
 
     task.cancelled(&cancel_msg)?;
     if let Some(err) = first_error.lock().unwrap().take() {
@@ -578,7 +580,7 @@ async fn download_stream(
     cancel_msg: String,
 ) -> Result<(), String> {
     let client = build_client(&route.proxy, route.direct, &user_agent, 8, 20, 7200)?;
-    let response = client.get(&route.url).send().await.map_err(|e| format!("下载失败：{e}"))?;
+    let response = until_cancelled(task, &cancel_msg, client.get(&route.url).send()).await?.map_err(|e| format!("下载失败：{e}"))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("HTTP 404 Not Found（资源不存在）".into());
     }
@@ -598,7 +600,7 @@ async fn download_stream(
     task.progress(&label, 0, expected_size);
     loop {
         task.cancelled(&cancel_msg)?;
-        let Some(chunk) = response.chunk().await.map_err(|e| format!("下载中断：{e}"))? else { break; };
+        let Some(chunk) = until_cancelled(task, &cancel_msg, response.chunk()).await?.map_err(|e| format!("下载中断：{e}"))? else { break; };
         downloaded += chunk.len() as u64;
         if expected_size > 0 && downloaded > expected_size {
             return Err("下载内容超出预期大小".into());
@@ -631,13 +633,16 @@ async fn download_stream(
 }
 
 /// Download a verified file across multiple candidate routes with concurrent racing,
-/// multi-threaded `Range` chunking, chunk-level resume, and instant `< 100ms` cancellation.
+/// multi-threaded `Range` chunking, chunk-level resume, and cancellation.
 pub fn fetch(task: &'static TaskControl, spec: &FetchSpec<'_>, routes: Vec<Route>) -> Result<PathBuf, String> {
     if let Some(parent) = spec.target.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let partial = spec.target.with_extension("partial");
     let meta = meta_path(&partial);
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(partial.with_extension("partial.lock")).map_err(|e| format!("无法打开下载锁：{e}"))?;
+    lock.try_lock().map_err(|_| "该文件正在另一个窗口中下载，请稍后重试")?;
 
     let target_owned = spec.target.to_path_buf();
     let partial_owned = partial.clone();
@@ -650,141 +655,208 @@ pub fn fetch(task: &'static TaskControl, spec: &FetchSpec<'_>, routes: Vec<Route
     let cancel_msg = spec.cancel_msg.to_string();
     let origin_url = spec.origin_url.to_string();
 
-    let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
-    let handle = tauri::async_runtime::spawn(async move {
-        let outcome = async {
-            task.progress(&format!("{label} · 正在测速选择最快线路…"), 0, expected_size);
-            let ordered = match race_routes(&routes, expected_size, &user_agent).await {
-                Ok(list) => list,
-                Err(err) if err.starts_with("HTTP 404") => {
-                    return Err(format!(
-                        "远程资源不存在（HTTP 404）：{origin_url}。该版本的资源链接可能已失效，请升级到最新版本，或手动导入对应的离线压缩包。"
-                    ));
-                }
-                Err(err) => return Err(err),
+    tauri::async_runtime::block_on(async move {
+        task.progress(&format!("{label} · 正在测速选择最快线路…"), 0, expected_size);
+        let ordered = match race_routes(task, &cancel_msg, &routes, expected_size, &user_agent).await {
+            Ok(list) => list,
+            Err(err) if err.starts_with("HTTP 404") => {
+                return Err(format!(
+                    "远程资源不存在（HTTP 404）：{origin_url}。该版本的资源链接可能已失效，请升级到最新版本，或手动导入对应的离线压缩包。"
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+
+        let total_routes = ordered.len();
+        let mut last_error = String::new();
+        let mut not_found_count = 0usize;
+
+        // Collect top fast Range-capable mirrors for multi-mirror chunk striping
+        // (when not pinned to a single explicit user proxy).
+        let ranged_mirrors: Vec<Route> = ordered
+            .iter()
+            .filter(|&&(idx, sr)| sr && !routes[idx].explicit_proxy)
+            .take(3)
+            .map(|&(idx, _)| routes[idx].clone())
+            .collect();
+
+        for (pos, (route_idx, supports_range)) in ordered.into_iter().enumerate() {
+            task.cancelled(&cancel_msg)?;
+            let route = routes[route_idx].clone();
+            let use_ranged = supports_range && expected_size >= MIN_RANGED_SIZE;
+            let use_multi_mirror = pos == 0 && use_ranged && !route.explicit_proxy && ranged_mirrors.len() >= 2;
+            let route_pool = if use_multi_mirror { ranged_mirrors.clone() } else { vec![route.clone()] };
+            let route_label = if use_multi_mirror {
+                format!("{label} · {} 镜像联合加速", route_pool.len())
+            } else {
+                format!("{label} · 线路 {}/{total_routes}（{}）", pos + 1, route.label)
             };
 
-            let total_routes = ordered.len();
-            let mut last_error = String::new();
-            let mut not_found_count = 0usize;
+            let step_result = if use_ranged {
+                match download_ranged(
+                    task,
+                    partial_owned.clone(),
+                    meta_owned.clone(),
+                    route_pool,
+                    spec,
+                    route_label.clone(),
+                ).await {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.contains("不支持分片") => {
+                        let _ = fs::remove_file(&meta_owned);
+                        download_stream(
+                            task,
+                            partial_owned.clone(),
+                            route.clone(),
+                            expected_size,
+                            route_label.clone(),
+                            user_agent.clone(),
+                            cancel_msg.clone(),
+                        ).await
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                let _ = fs::remove_file(&meta_owned);
+                download_stream(
+                    task,
+                    partial_owned.clone(),
+                    route.clone(),
+                    expected_size,
+                    route_label.clone(),
+                    user_agent.clone(),
+                    cancel_msg.clone(),
+                ).await
+            };
 
-            // Collect top fast Range-capable mirrors for multi-mirror chunk striping
-            // (when not pinned to a single explicit user proxy).
-            let ranged_mirrors: Vec<Route> = ordered
-                .iter()
-                .filter(|&&(idx, sr)| sr && !routes[idx].explicit_proxy)
-                .take(3)
-                .map(|&(idx, _)| routes[idx].clone())
-                .collect();
-
-            for (pos, (route_idx, supports_range)) in ordered.into_iter().enumerate() {
-                task.cancelled(&cancel_msg)?;
-                let route = routes[route_idx].clone();
-                let use_ranged = supports_range && expected_size >= MIN_RANGED_SIZE;
-                let use_multi_mirror = pos == 0 && use_ranged && !route.explicit_proxy && ranged_mirrors.len() >= 2;
-                let route_pool = if use_multi_mirror { ranged_mirrors.clone() } else { vec![route.clone()] };
-                let route_label = if use_multi_mirror {
-                    format!("{label} · {} 镜像联合加速", route_pool.len())
-                } else {
-                    format!("{label} · 线路 {}/{total_routes}（{}）", pos + 1, route.label)
-                };
-
-                let step_result = if use_ranged {
-                    match download_ranged(
-                        task,
-                        partial_owned.clone(),
-                        meta_owned.clone(),
-                        route_pool,
-                        expected_size,
-                        expected_sha.clone(),
-                        route_label.clone(),
-                        user_agent.clone(),
-                        cancel_msg.clone(),
-                    ).await {
-                        Ok(()) => Ok(()),
-                        Err(err) if err.contains("不支持分片") => {
+            match step_result {
+                Ok(()) => {
+                    task.progress(&format!("{label} · 正在校验完整性…"), expected_size, expected_size);
+                    match verify_file(&partial_owned, expected_size, &expected_sha, require_mz, task, &cancel_msg) {
+                        Ok(()) => {
+                            task.cancelled(&cancel_msg)?;
+                            fs::rename(&partial_owned, &target_owned).map_err(|e| e.to_string())?;
                             let _ = fs::remove_file(&meta_owned);
-                            download_stream(
-                                task,
-                                partial_owned.clone(),
-                                route.clone(),
-                                expected_size,
-                                route_label.clone(),
-                                user_agent.clone(),
-                                cancel_msg.clone(),
-                            ).await
+                            *LAST_GOOD_ROUTE.lock().unwrap() = Some(route.key);
+                            return Ok(target_owned);
                         }
-                        Err(err) => Err(err),
-                    }
-                } else {
-                    let _ = fs::remove_file(&meta_owned);
-                    download_stream(
-                        task,
-                        partial_owned.clone(),
-                        route.clone(),
-                        expected_size,
-                        route_label.clone(),
-                        user_agent.clone(),
-                        cancel_msg.clone(),
-                    ).await
-                };
-
-                match step_result {
-                    Ok(()) => {
-                        task.progress(&format!("{label} · 正在校验完整性…"), expected_size, expected_size);
-                        match verify_file(&partial_owned, expected_size, &expected_sha, require_mz, task, &cancel_msg) {
-                            Ok(()) => {
-                                if target_owned.exists() {
-                                    fs::remove_file(&target_owned).map_err(|e| e.to_string())?;
-                                }
-                                fs::rename(&partial_owned, &target_owned).map_err(|e| e.to_string())?;
-                                let _ = fs::remove_file(&meta_owned);
-                                *LAST_GOOD_ROUTE.lock().unwrap() = Some(route.key);
-                                return Ok(target_owned);
-                            }
-                            Err(err) => {
-                                // Corrupted partial: wipe so next route starts clean.
-                                let _ = fs::remove_file(&partial_owned);
-                                let _ = fs::remove_file(&meta_owned);
-                                last_error = format!("{}：{err}", route.label);
-                            }
+                        Err(err) => {
+                            task.cancelled(&cancel_msg)?;
+                            // Corrupted partial: wipe so next route starts clean.
+                            let _ = fs::remove_file(&partial_owned);
+                            let _ = fs::remove_file(&meta_owned);
+                            last_error = format!("{}：{err}", route.label);
                         }
-                    }
-                    Err(err) => {
-                        task.cancelled(&cancel_msg)?;
-                        if err.starts_with("HTTP 404") {
-                            not_found_count += 1;
-                            if route.is_origin || not_found_count >= 2 {
-                                return Err(format!(
-                                    "远程资源不存在（HTTP 404）：{origin_url}。该版本的资源链接可能已失效，请升级到最新版本，或手动导入对应的离线压缩包。"
-                                ));
-                            }
-                        }
-                        last_error = format!("{}：{err}", route.label);
                     }
                 }
+                Err(err) => {
+                    task.cancelled(&cancel_msg)?;
+                    if err.starts_with("HTTP 404") {
+                        not_found_count += 1;
+                        if route.is_origin || not_found_count >= 2 {
+                            return Err(format!(
+                                "远程资源不存在（HTTP 404）：{origin_url}。该版本的资源链接可能已失效，请升级到最新版本，或手动导入对应的离线压缩包。"
+                            ));
+                        }
+                    }
+                    last_error = format!("{}：{err}", route.label);
+                }
             }
-            Err(format!("所有下载线路均失败，请检查代理或镜像。{last_error}"))
-        }.await;
-        let _ = tx.send(outcome);
-    });
-
-    loop {
-        if task.is_cancelled() {
-            handle.abort();
-            return Err(spec.cancel_msg.into());
         }
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(outcome) => return outcome,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("下载任务已中止".into()),
-        }
-    }
+        Err(format!("所有下载线路均失败，请检查代理或镜像。{last_error}"))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_range_server(
+        fill: u8,
+        stall: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/synthetic.zip", socket.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let mut clients = vec![];
+            let start = Instant::now();
+            while clients.len() < 2 {
+                assert!(start.elapsed() < Duration::from_secs(8), "no range requests");
+                let Ok((mut conn, _)) = socket.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let req: Vec<_> = BufReader::new(&conn).lines().map_while(Result::ok)
+                    .take_while(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect();
+                if req[0].starts_with("head") {
+                    conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    let range = req.iter().find_map(|line| line.strip_prefix("range: bytes=")).unwrap();
+                    write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Length: 1048576\r\nContent-Range: bytes {range}/2097152\r\nConnection: close\r\n\r\n").unwrap();
+                    conn.write_all(&[fill; 256]).unwrap();
+                    clients.push(conn);
+                }
+            }
+            if let Some((ready, release)) = stall {
+                ready.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(8)).unwrap();
+            }
+            for mut conn in clients {
+                let _ = conn.write_all(&vec![fill; 1048576 - 256]);
+            }
+        });
+        (url, thread)
+    }
+
+    static LOCAL_DOWNLOAD: TaskControl = TaskControl::new();
+
+    fn run_fixture(target: &Path, url: &str, fill: u8) -> Result<PathBuf, String> {
+        let expected = format!("{:x}", Sha256::digest(vec![fill; 2097152]));
+        let route = Route { url: url.into(), proxy: "".into(), direct: true, label: "test".into(),
+                            key: "loopback".into(), is_origin: true, explicit_proxy: false };
+        let spec = FetchSpec {
+            target, expected_size: 2097152, expected_sha256: &expected,
+            require_mz_magic: false, label: "test", user_agent: "local", cancel_msg: "cancelled", origin_url: url,
+        };
+        LOCAL_DOWNLOAD.run("busy", "started", 0, "done", || fetch(&LOCAL_DOWNLOAD, &spec, vec![route]))
+    }
+
+    #[test]
+    fn cancellation_drains_slow_writers_before_same_target_retry() {
+        let dir = std::env::temp_dir().join(format!("cacer-range-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("file.zip");
+        fs::write(&target, "original").unwrap();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let (url, old_server) = local_range_server(b'A', Some((ready, stalled)));
+        let old_path = target.clone();
+        let old = std::thread::spawn(move || run_fixture(&old_path, &url, b'A'));
+        waiting.recv_timeout(Duration::from_secs(8)).unwrap();
+        let second = OpenOptions::new().read(true).write(true).open(dir.join("file.partial.lock")).unwrap();
+        assert!(second.try_lock().is_err());
+        LOCAL_DOWNLOAD.cancel();
+        assert_eq!(old.join().unwrap().unwrap_err(), "cancelled");
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert!(second.try_lock().is_ok());
+        drop(second);
+        let (url, server) = local_range_server(b'B', None);
+        assert_eq!(run_fixture(&target, &url, b'B').unwrap(), target);
+        server.join().unwrap();
+        release.send(()).unwrap();
+        old_server.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), vec![b'B'; 2097152]);
+        assert_eq!(LOCAL_DOWNLOAD.status().message, "done");
+        assert!(!dir.join("file.partial.meta").exists());
+        assert!(!dir.join("file.partial").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn chunk_plan_covers_exact_file_size() {

@@ -1,4 +1,7 @@
 mod downloader;
+mod downloads;
+mod install_guard;
+mod startup;
 mod runtime;
 mod fonts;
 mod task;
@@ -7,14 +10,14 @@ mod win_dialog;
 
 use serde_json::Value;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Absolute project root (the Rust crate lives in <root>/manager/src-tauri).
 /// Only the CLI is required here: the interpreter may be the machine-wide
 /// Python instead of a bundled runtime.
-fn has_runtime_layout(root: &PathBuf) -> bool {
+fn has_runtime_layout(root: &Path) -> bool {
     root.join("core").join("cli.py").is_file()
         || root.join("resources").join("core").join("cli.py").is_file()
 }
@@ -29,11 +32,11 @@ fn project_root() -> PathBuf {
     if let Ok(dir) = std::env::current_dir() {
         candidates.extend(dir.ancestors().map(PathBuf::from));
     }
-    candidates.into_iter().find(has_runtime_layout)
+    candidates.into_iter().find(|path| has_runtime_layout(path))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-fn bundled_python(root: &PathBuf) -> Option<PathBuf> {
+fn bundled_python(root: &Path) -> Option<PathBuf> {
     [
         root.join("runtime").join("python").join("python.exe"),
         root.join("resources").join("runtime").join("python").join("python.exe"),
@@ -111,7 +114,7 @@ fn registry_paths(text: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn is_windows_store_stub(path: &std::path::Path) -> bool {
+fn is_windows_store_stub(path: &Path) -> bool {
     path.to_string_lossy()
         .to_ascii_lowercase()
         .contains("\\microsoft\\windowsapps\\")
@@ -252,8 +255,8 @@ fn system_pythons() -> Vec<PathBuf> {
 /// Choose the best existing local Python on this machine: prefer one that
 /// already has all runtime dependencies installed; otherwise fall back to the
 /// first working Python 3 interpreter.
-pub(crate) fn best_local_python(root: &std::path::Path) -> Option<PathBuf> {
-    let code = code_root(&root.to_path_buf());
+pub(crate) fn best_local_python(root: &Path) -> Option<PathBuf> {
+    let code = code_root(root);
     let candidates = system_pythons();
     if candidates.is_empty() {
         return None;
@@ -276,7 +279,7 @@ pub(crate) fn best_local_python(root: &std::path::Path) -> Option<PathBuf> {
 
 /// Printed in the environment check so a detected interpreter is visible even
 /// when its dependencies are missing.
-fn python_version(python: &PathBuf) -> Option<String> {
+fn python_version(python: &Path) -> Option<String> {
     let output = silent_command(python)
         .args(["-c", "import sys;print(sys.version.split()[0])"])
         .output()
@@ -297,7 +300,7 @@ pub(crate) fn reset_python_cache() {
 /// Prefer a user-selected / local-reused venv or bundled runtime; otherwise
 /// detect the best machine-wide Python. Cached between polls and cleared on
 /// explicit re-check or setup.
-fn python_path(root: &PathBuf) -> PathBuf {
+fn python_path(root: &Path) -> PathBuf {
     if let Some(path) = runtime::selected_python(root)
         .or_else(|| bundled_python(root))
         .or_else(|| runtime::prepared_python(root))
@@ -322,7 +325,7 @@ fn python_path(root: &PathBuf) -> PathBuf {
     resolved
 }
 
-fn cli_path(root: &PathBuf) -> PathBuf {
+fn cli_path(root: &Path) -> PathBuf {
     let bundled = root.join("resources").join("core").join("cli.py");
     if bundled.is_file() { bundled } else { root.join("core").join("cli.py") }
 }
@@ -330,9 +333,9 @@ fn cli_path(root: &PathBuf) -> PathBuf {
 /// Run a probe process with a hard timeout and capture stdout/stderr so
 /// callers can report exact errors without hanging the UI.
 pub(crate) fn run_output_with_timeout(
-    program: &std::path::Path,
+    program: &Path,
     args: &[&str],
-    cwd: &std::path::Path,
+    cwd: &Path,
     timeout: std::time::Duration,
 ) -> Option<(bool, String, String)> {
     let mut child = silent_command(program)
@@ -377,15 +380,15 @@ pub(crate) fn run_output_with_timeout(
 /// Run a probe process with a hard timeout so a hanging interpreter can never
 /// stall the UI. Returns `None` on spawn failure or timeout.
 fn run_with_timeout(
-    program: &PathBuf,
+    program: &Path,
     args: &[&str],
-    cwd: &PathBuf,
+    cwd: &Path,
     timeout: std::time::Duration,
 ) -> Option<bool> {
     run_output_with_timeout(program, args, cwd, timeout).map(|(ok, _, _)| ok)
 }
 
-fn find_camoufox_exe(dir: &PathBuf, depth: usize) -> Option<PathBuf> {
+fn find_camoufox_exe(dir: &Path, depth: usize) -> Option<PathBuf> {
     let exe = dir.join("camoufox.exe");
     if exe.is_file() {
         return Some(exe);
@@ -405,7 +408,7 @@ fn find_camoufox_exe(dir: &PathBuf, depth: usize) -> Option<PathBuf> {
 
 /// Locate an installed engine on disk. Never ask camoufox for its path:
 /// `pkgman.get_path` resolves the build and may hit the network.
-fn find_engine(root: &PathBuf) -> Option<PathBuf> {
+fn find_engine(root: &Path) -> Option<PathBuf> {
     let mut dirs = vec![
         root.join("runtime").join("camoufox"),
         root.join("resources").join("runtime").join("camoufox"),
@@ -419,18 +422,18 @@ fn find_engine(root: &PathBuf) -> Option<PathBuf> {
     dirs.into_iter().find_map(|dir| find_camoufox_exe(&dir, 6))
 }
 
-fn code_root(root: &PathBuf) -> PathBuf {
+fn code_root(root: &Path) -> PathBuf {
     cli_path(root).parent().and_then(|p| p.parent())
-        .map(PathBuf::from).unwrap_or_else(|| root.clone())
+        .map(PathBuf::from).unwrap_or_else(|| root.to_path_buf())
 }
 
 /// User-owned data lives in one portable `data` folder so the whole
 /// directory can be copied to migrate to another machine. Development runs
 /// keep it under the repo; packaged builds use `%LOCALAPPDATA%\Cacer`
 /// (automatically migrating an existing legacy `ShadowFox` folder once).
-fn storage_root(root: &PathBuf) -> PathBuf {
+fn storage_root(root: &Path) -> PathBuf {
     let base = if has_runtime_layout(root) && root.join("core").join("cli.py").is_file() {
-        root.clone()
+        root.to_path_buf()
     } else if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let local = PathBuf::from(local_app_data);
         let cacer = local.join("Cacer");
@@ -440,14 +443,14 @@ fn storage_root(root: &PathBuf) -> PathBuf {
         }
         if cacer.exists() || !legacy.is_dir() { cacer } else { legacy }
     } else {
-        root.clone()
+        root.to_path_buf()
     };
     let data = base.join("data");
     let _ = std::fs::create_dir_all(&data);
     data
 }
 
-fn packs_dir(root: &PathBuf) -> PathBuf {
+fn packs_dir(root: &Path) -> PathBuf {
     let dir = storage_root(root).join("packs");
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -476,9 +479,19 @@ fn cli_timeout(args: &[&str]) -> Duration {
         "launch" | "stop" | "stop-all" | "cookies" => Duration::from_secs(120),
         "create" | "clone" | "rebuild" | "ext-install" | "ext-import"
         | "proxy-import" => Duration::from_secs(300),
-        "export" | "export-all" | "import" | "import-all" => Duration::from_secs(900),
+        "export" | "export-all" | "import" | "import-all" | "preview-restore" | "preview-import"
+        | "recovery-restore" | "recovery-purge" => Duration::from_secs(900),
         _ => Duration::from_secs(180),
     }
+}
+
+fn allow_hard_timeout(args: &[&str]) -> bool {
+    // A timed-out read can be repeated. A killed writer cannot run its
+    // rollback handlers. Network stages have their own bounded timeouts.
+    matches!(args.first().copied().unwrap_or(""),
+        "list" | "status" | "history" | "font-requirements" | "proxy-sources"
+        | "proxy-nodes" | "proxy-discover" | "ext-list" | "ext-search"
+        | "recovery-list" | "preview-restore" | "preview-import")
 }
 
 /// Extract a clean human-readable message from CLI stdout/stderr:
@@ -556,7 +569,7 @@ fn run_cli(args: &[&str]) -> Result<Value, String> {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline && allow_hard_timeout(args) {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
@@ -584,7 +597,7 @@ fn run_cli(args: &[&str]) -> Result<Value, String> {
     if stdout.is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(&stdout).map_err(|e| format!("bad CLI JSON {e}: {stdout}"))
+    serde_json::from_str(&stdout).map_err(|e| format!("本地服务返回的数据格式有误：{e}"))
 }
 
 /// Run the CLI off the async worker so URL downloads cannot stall the UI.
@@ -602,11 +615,15 @@ async fn list_identities() -> Result<Value, String> {
     run_cli_task(vec!["list".into()]).await
 }
 
-/// Instant native-Rust read of `profiles/*/identity.json` (< 2 ms) so the
+fn cached_strings(value: &Value) -> Vec<&str> {
+    value.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// Native-Rust read of `profiles/*/identity.json` so the
 /// home screen renders all environments immediately without waiting for Python
 /// startup or process-table probes. Live running status is reconciled right
 /// after by `list_identities`.
-fn list_identities_cached_from_dir(profiles_dir: &std::path::Path) -> Vec<Value> {
+fn list_identities_cached_from_dir(profiles_dir: &Path) -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir(profiles_dir) else {
         return Vec::new();
     };
@@ -623,11 +640,11 @@ fn list_identities_cached_from_dir(profiles_dir: &std::path::Path) -> Vec<Value>
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        let id = doc["id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if doc["id"].as_str() != Some(id.as_str()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            // The authoritative read will describe any damaged records.
+            continue;
+        }
         let sort_order = doc["sort_order"].as_i64().unwrap_or(0);
         let created_at = doc["created_at"].as_str().unwrap_or("").to_string();
         let os = doc["engine"]["os"]
@@ -638,22 +655,22 @@ fn list_identities_cached_from_dir(profiles_dir: &std::path::Path) -> Vec<Value>
         let network_mode = network["mode"].as_str().unwrap_or("direct");
         let summary = serde_json::json!({
             "id": id,
-            "status": "stopped",
+            "status": "unknown",
             "name": doc["name"].as_str().unwrap_or(""),
             "note": doc["note"].as_str().unwrap_or(""),
             "os": os,
             "country": doc["geo"]["country"].as_str().unwrap_or(""),
             "locale": doc["geo"]["locale"].as_str().unwrap_or(""),
             "timezone": doc["geo"]["timezone"].as_str().unwrap_or(""),
-            "languages": doc["geo"]["languages"].as_array().cloned().unwrap_or_default(),
+            "languages": cached_strings(&doc["geo"]["languages"]),
             "created_at": created_at,
             "network_mode": network_mode,
-            "proxy_server": network.get("proxy_server").cloned().unwrap_or(Value::Null),
-            "proxy_source": network.get("proxy_source").cloned().unwrap_or(Value::Null),
-            "proxy_node": network.get("proxy_node").cloned().unwrap_or(Value::Null),
-            "ui_locale": doc["launcher"].get("ui_locale").cloned().unwrap_or(Value::Null),
+            "proxy_server": network["proxy_server"].as_str(),
+            "proxy_source": network["proxy_source"].as_str(),
+            "proxy_node": network["proxy_node"].as_str(),
+            "ui_locale": doc["launcher"]["ui_locale"].as_str(),
             "memory_cache": doc["launcher"]["memory_cache"].as_bool().unwrap_or(true),
-            "disabled_extensions": doc["disabled_extensions"].as_array().cloned().unwrap_or_default(),
+            "disabled_extensions": cached_strings(&doc["disabled_extensions"]),
             "running": false,
             "pid": Value::Null,
         });
@@ -699,7 +716,7 @@ async fn environment_check(force: Option<bool>) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
 }
 
-fn is_verified_managed_python(root: &std::path::Path, python: &std::path::Path) -> bool {
+fn is_verified_managed_python(root: &Path, python: &Path) -> bool {
     let cache_dir = runtime::cache(root);
     if !python.starts_with(&cache_dir) {
         return false;
@@ -854,11 +871,11 @@ async fn font_overview(identity_id: Option<String>, country: Option<String>) -> 
     ).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
-fn download_settings() -> runtime::DownloadSettings { runtime::download_settings(&project_root()) }
+fn download_settings() -> Result<runtime::DownloadSettings, String> { runtime::download_settings(&project_root()) }
 
 #[tauri::command]
-fn save_download_settings(settings: runtime::DownloadSettings) -> Result<(), String> {
-    runtime::save_download_settings(&project_root(), &settings)
+fn save_download_settings(settings: runtime::DownloadChange) -> Result<(), String> {
+    runtime::update_download_settings(&project_root(), settings)
 }
 
 #[tauri::command]
@@ -963,7 +980,6 @@ async fn prepare_runtime(proxy: String) -> Result<Value, String> {
                 }
             }
 
-            let _ = runtime::prune_stale_caches(&root);
             Ok(serde_json::json!({
                 "environment": environment_check_sync()?,
             }))
@@ -1152,8 +1168,18 @@ fn system_proxy() -> Result<Value, String> {
     Ok(serde_json::json!({ "enabled": enabled, "server": server }))
 }
 
-#[tauri::command]
-async fn edit_identity(id: String, req: Value) -> Result<Value, String> {
+fn push_extension_selection(req: &Value, args: &mut Vec<String>) -> Result<(), String> {
+    let Some(value) = req.get("disabled_extensions") else { return Ok(()) };
+    let slugs = value.as_array().ok_or("扩展选择格式错误")?.iter()
+        .map(|item| item.as_str().filter(|s| !s.trim().is_empty() && !s.contains(','))
+            .ok_or("扩展名称格式错误"))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Omitted means keep the existing selection, explicitly empty means clear.
+    args.push(format!("--disabled-extensions={}", slugs.join(",")));
+    Ok(())
+}
+
+fn push_edit_options(req: &Value, args: &mut Vec<String>) -> Result<(), String> {
     let name = req["name"].as_str().unwrap_or("");
     let note = req["note"].as_str();
     let network = req["network"].as_str().unwrap_or("");
@@ -1164,7 +1190,7 @@ async fn edit_identity(id: String, req: Value) -> Result<Value, String> {
     let ui_locale = req["ui_locale"].as_str();
     let memory_cache = req["memory_cache"].as_bool();
 
-    let mut args: Vec<String> = vec!["edit".into(), id.clone()];
+    push_extension_selection(req, args)?;
     if !name.is_empty() {
         args.push("--name".into());
         args.push(name.to_string());
@@ -1202,6 +1228,13 @@ async fn edit_identity(id: String, req: Value) -> Result<Value, String> {
         args.push("--proxy-server".into());
         args.push(server.to_string());
     }
+    Ok(())
+}
+
+#[tauri::command]
+async fn edit_identity(id: String, req: Value) -> Result<Value, String> {
+    let mut args = vec!["edit".into(), id];
+    push_edit_options(&req, &mut args)?;
     run_cli_task(args).await
 }
 
@@ -1238,9 +1271,12 @@ async fn import_cookies(id: String, input: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn rebuild_identity(id: String, os: String, country: String) -> Result<Value, String> {
+async fn rebuild_identity(id: String, os: String, country: String, req: Option<Value>) -> Result<Value, String> {
     let mut args: Vec<String> =
         vec!["rebuild".into(), id, "--max-draws".into(), "80".into()];
+    if let Some(edits) = req {
+        push_edit_options(&edits, &mut args)?;
+    }
     if !os.is_empty() {
         args.push("--os".into());
         args.push(os);
@@ -1271,6 +1307,28 @@ async fn delete_identity(id: String, purge: bool) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn recovery_list() -> Result<Value, String> {
+    run_cli_task(vec!["recovery-list".into()]).await
+}
+
+#[tauri::command]
+async fn recovery_restore(kind: String, key: String, as_copy: bool, archive: Option<String>) -> Result<Value, String> {
+    let mut args = vec!["recovery-restore".into(), kind, key];
+    if as_copy { args.push("--as-copy".into()); }
+    if let Some(file) = archive { args.extend(["--archive".into(), file]); }
+    run_cli_task(args).await
+}
+
+#[tauri::command]
+async fn recovery_purge(kind: String, key: String) -> Result<Value, String> {
+    run_cli_task(vec!["recovery-purge".into(), kind, key]).await
+}
+
+// Do not let the same manager start a new helper between the last runtime
+// check and the updater taking over. The write side stays closed until exit.
+static INSTALLING: std::sync::RwLock<bool> = std::sync::RwLock::new(false);
+
+#[tauri::command]
 async fn launch_identity(id: String) -> Result<Value, String> {
     let check_id = id.clone();
     let plan = tauri::async_runtime::spawn_blocking(move ||
@@ -1282,7 +1340,13 @@ async fn launch_identity(id: String) -> Result<Value, String> {
     // The Python CLI supervises the detached browser helper. Returning after
     // the helper publishes `starting` keeps the Tauri UI responsive; the
     // frontend refresh loop observes the later `running` state.
-    run_cli_task(vec!["launch".into(), id, "--no-wait".into()]).await
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = INSTALLING.try_read().map_err(|_| "更新进行中，暂不能启动环境")?;
+        if *guard {
+            return Err("更新进行中，暂不能启动环境".into());
+        }
+        run_cli(&["launch", &id, "--no-wait"])
+    }).await.map_err(|e| format!("命令执行失败：{e}"))?
 }
 
 #[tauri::command]
@@ -1317,18 +1381,26 @@ async fn proxy_nodes(source: String) -> Result<Value, String> {
 
 /// Async: subscription URLs are fetched over the network.
 #[tauri::command]
-async fn proxy_import(kind: String, value: String, name: String, label: String) -> Result<Value, String> {
+async fn proxy_import(
+    kind: String, value: String, name: String, label: String,
+    conflict: Option<String>, expected: Option<String>,
+) -> Result<Value, String> {
     let value = value.trim();
     if value.is_empty() {
         return Err("订阅内容不能为空".into());
     }
     let mut args: Vec<String> = vec![
         "proxy-import".into(),
+        "--conflict".into(),
+        conflict.unwrap_or_else(|| "copy".into()),
         "--kind".into(),
         kind,
         "--value".into(),
         value.to_string(),
     ];
+    if let Some(revision) = expected.filter(|s| !s.is_empty()) {
+        args.push(format!("--expected={revision}"));
+    }
     if !name.trim().is_empty() {
         args.push("--name".into());
         args.push(name.trim().to_string());
@@ -1533,8 +1605,7 @@ async fn export_pack(id: String, name: String, output: Option<String>) -> Result
     Ok(value)
 }
 
-#[tauri::command]
-async fn import_pack(file: String) -> Result<Value, String> {
+fn pack_path(file: &str) -> Result<String, String> {
     let file = file.trim().trim_matches('"');
     if file.is_empty() {
         return Err("请选择身份包".into());
@@ -1555,7 +1626,17 @@ async fn import_pack(file: String) -> Result<Value, String> {
         }
         managed
     };
-    run_cli_task(vec!["import".into(), path.to_string_lossy().to_string()]).await
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn preview_pack(file: String) -> Result<Value, String> {
+    run_cli_task(vec!["preview-import".into(), pack_path(&file)?]).await
+}
+
+#[tauri::command]
+async fn import_pack(file: String, token: String) -> Result<Value, String> {
+    run_cli_task(vec!["import".into(), pack_path(&file)?, "--token".into(), token]).await
 }
 
 /// Whole-data migration: one zip holding every environment (including saved
@@ -1576,7 +1657,12 @@ async fn export_all_data(archive: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn import_all_data(archive: String) -> Result<Value, String> {
+async fn preview_restore(archive: String) -> Result<Value, String> {
+    run_cli_task(vec!["preview-restore".into(), "--archive".into(), archive]).await
+}
+
+#[tauri::command]
+async fn import_all_data(archive: String, token: String) -> Result<Value, String> {
     let archive = archive.trim();
     if archive.is_empty() {
         return Err("请填写数据包路径".into());
@@ -1585,6 +1671,8 @@ async fn import_all_data(archive: String) -> Result<Value, String> {
         "import-all".into(),
         "--archive".into(),
         archive.to_string(),
+        "--token".into(),
+        token,
     ])
     .await
 }
@@ -1606,42 +1694,18 @@ async fn launch_history(limit: usize) -> Result<Value, String> {
     run_cli_task(vec!["history".into(), "--limit".into(), limit]).await
 }
 
-fn list_downloads_from_root(data_root: &std::path::Path) -> Vec<Value> {
-    let path = data_root.join("downloads.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .filter_map(|item| {
-            let mut map = item.as_object()?.clone();
-            let exists = map
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|p| !p.is_empty())
-                .is_some_and(|p| std::path::Path::new(p).is_file());
-            map.insert("exists".into(), Value::Bool(exists));
-            Some(Value::Object(map))
-        })
-        .collect()
+#[tauri::command]
+async fn list_downloads() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| downloads::list(&storage_root(&project_root())).map(Value::Array))
+        .await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn list_downloads() -> Result<Value, String> {
-    let data_root = storage_root(&project_root());
-    Ok(Value::Array(list_downloads_from_root(&data_root)))
-}
-
-#[tauri::command]
-fn clear_downloads() -> Result<Value, String> {
-    let data_root = storage_root(&project_root());
-    std::fs::create_dir_all(&data_root).map_err(|e| format!("无法访问数据目录：{e}"))?;
-    std::fs::write(data_root.join("downloads.json"), "[]")
-        .map_err(|e| format!("无法清空下载记录：{e}"))?;
-    Ok(serde_json::json!({ "ok": true }))
+async fn clear_downloads(ids: Vec<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        downloads::clear(&storage_root(&project_root()), ids)
+            .map(|removed| serde_json::json!({ "ok": true, "removed": removed }))
+    }).await.map_err(|e| e.to_string())?
 }
 
 // ------------------------------------------------------------ self update
@@ -1654,8 +1718,8 @@ async fn check_update() -> Result<update::UpdateInfo, String> {
 }
 
 #[tauri::command]
-async fn download_update() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| update::download(&project_root()))
+async fn download_update(expected: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || update::download(&project_root(), &expected))
         .await.map_err(|e| e.to_string())?
 }
 
@@ -1668,8 +1732,21 @@ fn cancel_update() { update::cancel(); }
 /// Start the downloaded installer (which keeps the directory page editable)
 /// and close the running app so the installer can replace its files.
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| update::install(&project_root()))
+async fn install_update(app: tauri::AppHandle, expected: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let mut guard = INSTALLING.try_write().map_err(|_| "正在启动环境或安装更新，请稍后重试")?;
+        if *guard {
+            return Err("更新已经开始".into());
+        }
+        let root = project_root();
+        if runtime::status().busy || update::status().busy {
+            return Err("请等待资源或更新包准备完毕".into());
+        }
+        let _data_lock = install_guard::lock_when_idle(&storage_root(&root))?;
+        update::install(&root, &expected)?;
+        *guard = true;
+        Ok(())
+    })
         .await.map_err(|e| e.to_string())??;
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(400));
@@ -1678,16 +1755,33 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn update_startup() -> Result<Option<Value>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let root = project_root();
+        if let Ok(session) = std::env::var("CACER_UPDATE_SESSION") {
+            startup::acknowledge(&root, &session)?;
+            Ok(None)
+        } else {
+            Ok(startup::notice(&root, &storage_root(&root)))
+        }
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn inactive_caches() -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(|| runtime::inactive_caches(&project_root()))
+        .await.map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    std::thread::spawn(|| {
-        let root = project_root();
-        let _ = runtime::prune_stale_caches(&root);
-    });
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             list_identities,
             list_identities_cached,
+            inactive_caches,
+            update_startup,
             open_profile_dir,
             environment_check,
             runtime_status,
@@ -1714,6 +1808,9 @@ pub fn run() {
             import_cookies,
             rebuild_identity,
             delete_identity,
+            recovery_list,
+            recovery_restore,
+            recovery_purge,
             launch_identity,
             stop_identity,
             stop_all_identities,
@@ -1734,7 +1831,9 @@ pub fn run() {
             data_overview,
             export_pack,
             import_pack,
+            preview_pack,
             export_all_data,
+            preview_restore,
             import_all_data,
             open_data_dir,
             launch_history,
@@ -1812,6 +1911,55 @@ HKEY_CURRENT_USER\\SOFTWARE\\Python\\PythonCore\\3.13\\InstallPath
     }
 
     #[test]
+    fn extension_edits_distinguish_omitted_and_empty_lists() {
+        let mut args = Vec::new();
+        push_extension_selection(&serde_json::json!({}), &mut args).unwrap();
+        assert!(args.is_empty());
+        push_extension_selection(&serde_json::json!({"disabled_extensions": ["alpha", "beta"]}), &mut args).unwrap();
+        push_extension_selection(&serde_json::json!({"disabled_extensions": []}), &mut args).unwrap();
+        assert_eq!(args, vec!["--disabled-extensions=alpha,beta", "--disabled-extensions="]);
+        assert!(push_extension_selection(&serde_json::json!({"disabled_extensions": 1}), &mut args).is_err());
+    }
+
+    #[test]
+    fn committed_writes_are_not_terminated_by_a_probe_timeout() {
+        for name in ["import-all", "rebuild", "launch", "stop", "ext-install", "proxy-refresh"] {
+            assert!(!allow_hard_timeout(&[name]));
+        }
+        assert!(allow_hard_timeout(&["list"]));
+        assert!(allow_hard_timeout(&["preview-restore"]));
+    }
+
+    #[test]
+    fn update_guard_includes_orphaned_and_unreadable_runtime_records() {
+        let dir = std::env::temp_dir().join(format!("cacer-idle-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let profiles = dir.join("profiles");
+        assert!(install_guard::check_idle_profiles(&profiles).is_ok());
+        let profile = profiles.join("demo");
+        std::fs::create_dir_all(&profile).unwrap();
+        assert!(install_guard::check_idle_profiles(&profiles).is_ok());
+        std::fs::write(profile.join("runtime.json"), b"incomplete").unwrap();
+        assert!(install_guard::check_idle_profiles(&profiles).is_err());
+        std::fs::remove_file(profile.join("runtime.json")).unwrap();
+        assert!(install_guard::check_idle_profiles(&profiles).is_ok());
+        let guard = install_guard::lock_when_idle(&dir).unwrap();
+        assert!(install_guard::lock_when_idle(&dir).is_err());
+        drop(guard);
+        #[cfg(windows)]
+        {
+            let folder = profile.join("profile");
+            std::fs::create_dir(&folder).unwrap();
+            let busy = std::fs::File::create(folder.join("parent.lock")).unwrap();
+            assert!(install_guard::lock_when_idle(&dir).is_err());
+            drop(busy);
+        }
+        assert!(install_guard::lock_when_idle(&dir).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn list_identities_cached_reads_and_sorts_profiles() {
         let base = std::env::temp_dir().join(format!("cacer-id-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1835,6 +1983,14 @@ HKEY_CURRENT_USER\\SOFTWARE\\Python\\PythonCore\\3.13\\InstallPath
         assert_eq!(list[1]["id"], "id_b");
         assert_eq!(list[1]["network_mode"], "proxy");
         assert_eq!(list[1]["proxy_node"], "JP-1");
+        std::fs::write(p1.join("identity.json"), r#"{"id":"id_a"}"#).unwrap();
+        std::fs::write(p2.join("identity.json"),
+            r#"{"id":"id_a","geo":{"languages":[{},"en"]},"network":{"proxy_node":{"a":1}},"disabled_extensions":[{}]}"#).unwrap();
+        let list = list_identities_cached_from_dir(&base);
+        assert_eq!(list.len(), 1);
+        assert!(list[0]["proxy_node"].is_null());
+        assert_eq!(list[0]["languages"], serde_json::json!(["en"]));
+        assert_eq!(list[0]["disabled_extensions"], serde_json::json!([]));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1850,7 +2006,7 @@ HKEY_CURRENT_USER\\SOFTWARE\\Python\\PythonCore\\3.13\\InstallPath
             {"id": "2", "filename": "gone.txt", "path": base.join("gone.txt").to_string_lossy()}
         ]);
         std::fs::write(base.join("downloads.json"), payload.to_string()).unwrap();
-        let list = list_downloads_from_root(&base);
+        let list = downloads::list(&base).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["exists"], true);
         assert_eq!(list[1]["exists"], false);

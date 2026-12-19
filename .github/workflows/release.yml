@@ -149,18 +149,26 @@ jobs:
         run: |
           python -m pip install -r requirements-runtime.txt pytest fonttools==4.60.1
           if ($LASTEXITCODE -ne 0) { throw 'pytest installation failed' }
+          . ./checks/test-environment.ps1
           python -m pytest checks -q -p no:cacheprovider
           if ($LASTEXITCODE -ne 0) { throw 'Backend checks failed' }
           npm --prefix manager exec -- tsc --noEmit --project manager/tsconfig.json
           if ($LASTEXITCODE -ne 0) { throw 'TypeScript checks failed' }
+          npm --prefix manager run build
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
+          python checks/desktop_ui.py manager/dist
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop interaction checks failed' }
 
       - name: Check runtime manifest and installer
         run: |
           $tag = (Get-Content runtime-release.txt -Raw).Trim()
           python tools/check_runtime_manifest.py --tag $tag
           if ($LASTEXITCODE -ne 0) { throw 'Runtime manifest check failed' }
-          cargo test --manifest-path manager/src-tauri/Cargo.toml --lib -- --test-threads=1
+          . ./checks/test-environment.ps1
+          cargo test --locked --manifest-path manager/src-tauri/Cargo.toml --all-targets -- --test-threads=8
           if ($LASTEXITCODE -ne 0) { throw 'Runtime installer checks failed' }
+          cargo test --locked --manifest-path manager/src-tauri/Cargo.toml --lib cross_language_locks -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'Python and Rust lock interop failed' }
 
       - name: Smoke test current app with fixed runtime assets
         run: |
@@ -188,6 +196,13 @@ jobs:
           # Package lightweight incremental hot-update patch (~3-4 MB, excludes unchanged Camoufox engine).
           python tools/package_patch.py --version $env:RELEASE_VERSION
           if ($LASTEXITCODE -ne 0) { throw 'Incremental patch packaging failed' }
+
+          . ./checks/test-environment.ps1
+          $patches = @(Get-ChildItem release-assets -File -Filter '*-patch.zip')
+          if ($patches.Count -ne 1) { throw 'Expected exactly one patch archive' }
+          $env:CACER_TEST_PATCH = $patches[0].FullName
+          cargo test --locked --manifest-path manager/src-tauri/Cargo.toml --bin cacer-updater packaged_patch -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged upgrade and rollback checks failed' }
 
           Get-ChildItem release-assets -File | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

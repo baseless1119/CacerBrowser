@@ -173,10 +173,10 @@ img.empty-mark { display: block; margin: 0 auto 14px; width: 48px; height: 48px;
 .sidebar-bottom.service-warning strong { color: var(--orange-text); }
 
 /* ---- Topbar & page container ------------------------------------------- */
-.workspace { flex: 1; min-width: 0; background: var(--bg); }
+.workspace { --topbar-height: 58px; flex: 1; min-width: 0; background: var(--bg); }
 .topbar {
   position: sticky; top: 0; z-index: 10;
-  height: 58px; display: flex; align-items: center; justify-content: space-between;
+  height: var(--topbar-height); display: flex; align-items: center; justify-content: space-between;
   padding: 0 34px; background: var(--topbar-bg); backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
 }
@@ -278,8 +278,6 @@ tbody tr.row-drop-target { box-shadow: inset 0 2px 0 var(--primary); }
 }
 .profile-name-btn:hover { color: var(--primary-text); }
 .profile-cell span { color: var(--muted); margin-top: 2px; font-size: 11.5px; max-width: 175px; overflow: hidden; text-overflow: ellipsis; }
-.download-name-cell { min-width: 0; max-width: 260px; }
-.download-name-cell strong, .download-name-cell span { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .country-avatar {
   display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px;
   background: var(--surface-2); border: 1px solid var(--border-subtle); overflow: hidden; flex: none;
@@ -708,13 +706,14 @@ input:focus, select:focus, textarea:focus { background: var(--surface); border-c
 
 /* ---- Top-Layer Floating Toasts & Runtime Progress ----------------------- */
 .toast-host {
-  position: fixed; inset: auto; top: 18px; right: 20px; margin: 0; padding: 0; border: 0;
+  position: fixed; inset: auto; top: 5px; left: 50%; transform: translateX(-50%); margin: 0; padding: 0; border: 0;
   background: transparent; overflow: visible; z-index: 9998;
-  display: flex; flex-direction: column; gap: 8px; max-width: min(380px, 90vw); pointer-events: none;
+  display: flex; flex-direction: column-reverse; align-items: center; gap: 6px;
+  width: max-content; max-width: min(360px, 86vw); pointer-events: none;
 }
 .toast-item {
-  pointer-events: auto; display: flex; align-items: center; gap: 9px;
-  padding: 10px 14px; border-radius: 11px; border: 1px solid var(--border);
+  pointer-events: auto; display: flex; align-items: center; gap: 9px; max-width: 100%;
+  padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border);
   background: var(--surface); color: var(--text); font-size: 12.5px; line-height: 1.45;
   box-shadow: var(--shadow-md);
 }
@@ -740,23 +739,6 @@ input:focus, select:focus, textarea:focus { background: var(--surface); border-c
 .download-toast span { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
 
 /* ---- Responsive Breakpoints -------------------------------------------- */
-@media (min-width: 1101px) {
-  .env-table th:nth-child(1) { width: 25%; }
-  .env-table th:nth-child(2) { width: 13%; }
-  .env-table th:nth-child(3) { width: 28%; }
-  .env-table th:nth-child(4) { width: 18%; }
-  .env-table th:nth-child(5) { width: 16%; }
-}
-@media (max-width: 1100px) {
-  .env-table { table-layout: fixed; }
-  .env-table th:nth-child(4), .env-table td:nth-child(4) { display: none; }
-  .env-table th:nth-child(1) { width: 32%; }
-  .env-table th:nth-child(2) { width: 16%; }
-  .env-table th:nth-child(3) { width: 30%; }
-  .env-table th:nth-child(5) { width: 22%; }
-  .profile-name-btn, .profile-cell span { max-width: 145px; }
-  .table-actions { gap: 4px; }
-}
 @media (max-width: 1000px) {
   .sidebar { width: 196px; flex-basis: 196px; }
   .topbar, .content { padding-left: 22px; padding-right: 22px; }

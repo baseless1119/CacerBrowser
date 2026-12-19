@@ -9,6 +9,19 @@ from core.identity import Geo, Identity, Launcher, _extract_geo, create_identity
 from core.launcher import build_launch_options
 
 
+@pytest.fixture(autouse=True)
+def isolated_engine_resources(tmp_path, monkeypatch):
+    """Launch option tests must never brand or modify the installed engine."""
+    from core import engine, launcher
+    monkeypatch.delenv("CACER_ENGINE_DIR", raising=False)
+    root = tmp_path / "isolated-app"
+    executable = root / "runtime" / "camoufox" / "camoufox.exe"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    monkeypatch.setattr(engine, "__file__", str(root / "core" / "engine.py"))
+    monkeypatch.setattr(launcher, "_silence_gpu_probe", lambda *_: None)
+
+
 def _base_fingerprint():
     """A coherent macOS/FR fpgen-style fingerprint (hand-built for validator
     tests; the draw tests below use the real generator)."""

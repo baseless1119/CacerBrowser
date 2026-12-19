@@ -149,9 +149,31 @@ class Identity:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Identity":
+        # Files can be edited outside the manager. Never pass arbitrary JSON
+        # values to the list UI, even when the JSON itself parses successfully.
+        if not isinstance(data, dict) or not all(isinstance(data.get(key), dict)
+                for key in ("geo", "launcher", "engine", "fingerprint")):
+            raise ValueError("环境配置结构不完整")
         geo = data["geo"]
         launcher = data["launcher"]
-        network = data.get("network") or {}
+        network = {} if data.get("network") is None else data["network"]
+        if not isinstance(network, dict):
+            raise ValueError("网络配置格式不正确")
+        required = (data["id"], data["name"], data["created_at"], data["engine"]["os"],
+                    geo["country"], geo["locale"], geo["timezone"])
+        optional = (data.get("note"), geo.get("region"), launcher.get("ui_locale"),
+                    network.get("mode"), network.get("proxy_server"),
+                    network.get("proxy_source"), network.get("proxy_node"))
+        languages = geo.get("languages", [])
+        disabled = data.get("disabled_extensions")
+        if disabled is None:
+            disabled = []
+        if not isinstance(languages, list) or not isinstance(disabled, list):
+            raise ValueError("环境语言或扩展列表格式不正确")
+        for value in (*required, *(item for item in optional if item is not None), *languages, *disabled):
+            if not isinstance(value, str):
+                raise ValueError("环境配置包含无效的文本字段")
+            value.encode("utf-8")  # Reject unpaired surrogates before JSON output.
         # Legacy files could carry the removed "tor" mode (an old default that
         # never had a running arti behind it). Treat it as direct so launch can
         # never silently fall through without a proxy.
@@ -168,7 +190,7 @@ class Identity:
                 region=geo.get("region"),
                 locale=geo["locale"],
                 timezone=geo["timezone"],
-                languages=list(geo.get("languages", [])),
+                languages=list(languages),
             ),
             fingerprint=data["fingerprint"],
             launcher=Launcher(
@@ -182,11 +204,9 @@ class Identity:
             proxy_server=network.get("proxy_server"),
             proxy_source=network.get("proxy_source"),
             proxy_node=network.get("proxy_node"),
-            note=data.get("note", ""),
+            note=data.get("note") or "",
             sort_order=int(data.get("sort_order", 0)),
-            disabled_extensions=[
-                str(slug) for slug in (data.get("disabled_extensions") or [])
-            ],
+            disabled_extensions=list(disabled),
         )
 
     @classmethod
@@ -219,6 +239,7 @@ class Identity:
         memory_cache: Optional[bool] = None,
         disabled_extensions: Optional[List[str]] = None,
         profiles_dir: Path = Path("profiles"),
+        persist: bool = True,
     ) -> "Identity":
         """Edit user-facing metadata only. The fingerprint is immutable by
         design: a live identity whose device changes breaks site continuity
@@ -267,7 +288,8 @@ class Identity:
             raise ValueError(
                 "proxy mode requires proxy_server or proxy_source + proxy_node"
             )
-        self.save(profiles_dir)
+        if persist:
+            self.save(profiles_dir)
         return self
 
 
@@ -342,7 +364,7 @@ def next_sort_order(profiles_dir: Path) -> int:
                     highest,
                     int(json.loads(f.read_text(encoding="utf-8")).get("sort_order", 0)),
                 )
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
                 continue
     return highest + 1
 

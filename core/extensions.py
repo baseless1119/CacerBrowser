@@ -27,6 +27,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .fsutil import file_lock, write_text_atomic
+
 log = logging.getLogger(__name__)
 
 AMO_API = "https://addons.mozilla.org/api/v5/addons"
@@ -43,6 +45,8 @@ _SAFE_EXT = (".xpi", ".zip")
 
 def repo_root(profiles_dir: Path) -> Path:
     root = Path(profiles_dir).resolve().parent / "extensions"
+    if root.resolve() != root:
+        raise ValueError("扩展库目录已重定向，请核对资料位置")
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -78,22 +82,36 @@ def _load_registry(root: Path) -> List[Dict[str, Any]]:
     path = _registry_path(root)
     if not path.is_file():
         return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+    return validate_registry(json.loads(path.read_text(encoding="utf-8")))
+
+
+def validate_registry(data) -> List[Dict[str, Any]]:
     items = data.get("extensions") if isinstance(data, dict) else data
-    return [item for item in (items or []) if isinstance(item, dict) and item.get("slug")]
+    if not isinstance(items, list):
+        raise ValueError("扩展清单损坏，已保留原文件")
+    seen = set()
+    for item in items:
+        slug = item.get("slug") if isinstance(item, dict) else None
+        if (not isinstance(slug, str) or not slug or _safe_component(slug) != slug
+                or slug.casefold() in seen or not isinstance(item.get("dir"), str)):
+            raise ValueError("扩展清单损坏或存在同名项目，已保留原文件")
+        seen.add(slug.casefold())
+        parts = item["dir"].replace("\\", "/").split("/")
+        if len(parts) != 2 or parts[0] != slug or _safe_component(parts[1]) != parts[1]:
+            raise ValueError("扩展库位置异常，已保留原文件")
+    return items
+
+
+def _package_directory(root: Path, item: dict) -> Path:
+    directory = root / item["dir"].replace("\\", "/")
+    if directory.resolve() != directory or (directory / "manifest.json").is_symlink():
+        raise ValueError("扩展指向了其他位置，请检查扩展库")
+    return directory
 
 
 def _save_registry(root: Path, items: List[Dict[str, Any]]) -> None:
-    path = _registry_path(root)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(
-        json.dumps({"extensions": items}, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    tmp.replace(path)
+    write_text_atomic(_registry_path(root), json.dumps(
+        {"extensions": items}, indent=2, ensure_ascii=False))
 
 
 # ------------------------------------------------------------------ metadata
@@ -211,21 +229,19 @@ def _engine_addon_id() -> str:
         return ""
 
 
-def _public(entry: Dict[str, Any], root: Path) -> Dict[str, Any]:
-    directory = Path(entry.get("dir") or "")
-    if not directory.is_absolute():
-        directory = root / directory
+def _public(entry: Dict[str, Any], root: Path, *, bundled=False) -> Dict[str, Any]:
+    directory = Path(entry["dir"]) if bundled else _package_directory(root, entry)
     return {
         "slug": entry.get("slug", ""),
         "addon_id": entry.get("addon_id", ""),
-        "name": entry.get("name", ""),
+        "name": str(entry.get("name") or entry["slug"]),
         "summary": entry.get("summary", ""),
         "version": entry.get("version", ""),
         "source": entry.get("source", "local"),
         "installed_at": entry.get("installed_at", ""),
         "icon": entry.get("icon", ""),
-        "engine": bool(entry.get("engine")),
-        "removable": bool(entry.get("removable", True)),
+        "engine": bundled,
+        "removable": not bundled,
         "present": (directory / "manifest.json").is_file(),
     }
 
@@ -239,24 +255,15 @@ def list_extensions(profiles_dir: Path) -> List[Dict[str, Any]]:
     result: List[Dict[str, Any]] = []
     engine = _engine_entry()
     if engine:
-        result.append(_public(engine, root))
-    stale = False
+        result.append(_public(engine, root, bundled=True))
     engine_id = _engine_addon_id()
     for entry in _load_registry(root):
         public = _public(entry, root)
-        if not public["present"]:
-            stale = True
-            continue
         if public["slug"] == ENGINE_SLUG:
             continue
         if engine_id and public["addon_id"] == engine_id:
             continue
         result.append(public)
-    if stale:
-        _save_registry(root, [
-            entry for entry in _load_registry(root)
-            if _public(entry, root)["present"]
-        ])
     return result
 
 
@@ -272,82 +279,109 @@ def enabled_addon_dirs(profiles_dir: Path, disabled: Optional[List[str]] = None)
     for entry in _load_registry(root):
         if entry.get("slug") in blocked:
             continue
-        directory = Path(entry.get("dir") or "")
-        if not directory.is_absolute():
-            directory = root / directory
-        if (directory / "manifest.json").is_file():
-            dirs.append(str(directory))
+        directory = _package_directory(root, entry)
+        if not (directory / "manifest.json").is_file():
+            raise ValueError("启用的扩展文件缺失，请重新安装或在当前环境关闭该扩展")
+        if entry.get("addon_id") and _manifest_meta(directory)["addon_id"] != entry["addon_id"]:
+            raise ValueError("扩展标识与清单不符，请重新安装")
+        dirs.append(str(directory))
     return dirs
 
 
-def sync_profile_extensions(
-        profile_dir: Path,
-        profiles_dir: Path,
-        disabled: Optional[List[str]] = None,
-) -> List[str]:
-    """Mirror this environment's enabled add-ons into <profile>/extensions/.
+class ExtensionSyncError(RuntimeError):
+    """A required extension change failed. The environment must stay closed."""
 
-    camoufox's own `addons=` option installs temporary add-ons: their settings
-    (uBlock rules, translator preferences, ...) are wiped on every restart.
-    Installing the same extracted directories as profile add-ons instead makes
-    them permanent, so settings persist per environment. The switch stays a
-    launch-time file operation: removing the folder makes Firefox uninstall the
-    add-on cleanly (verified), restoring it re-installs it. Nothing here touches
-    the fingerprint.
-    """
-    profile = Path(profile_dir)
+
+def _check_id(value: str) -> str:
+    if not isinstance(value, str) or not value or _addon_dir_name(value) != value:
+        raise ValueError("扩展缺少可用的 Firefox ID，无法安装为持久扩展")
+    return value
+
+
+def sync_profile_extensions(
+        profile_dir: Path, profiles_dir: Path, disabled: Optional[List[str]] = None,
+) -> List[str]:
+    """Publish one coherent set before the browser starts, or keep it closed."""
+    try:
+        with file_lock(Path(profiles_dir).resolve().parent / ".shadowfox.lock"):
+            return _sync_extensions(Path(profile_dir), profiles_dir, disabled)
+    except Exception as exc:
+        raise ExtensionSyncError("扩展同步失败，请关闭占用文件的程序并核对扩展中心后重试") from exc
+
+
+def _sync_extensions(profile: Path, profiles_dir: Path, disabled: Optional[List[str]]) -> List[str]:
     target_root = profile / "extensions"
     state_path = profile / SYNC_STATE_FILE
-    try:
-        previous = set(json.loads(
-            state_path.read_text(encoding="utf-8")).get("ids") or [])
-    except Exception:
-        previous = set()
+    previous = set()
+    if state_path.exists():
+        ids = json.loads(state_path.read_text(encoding="utf-8"))["ids"]
+        if not isinstance(ids, list):
+            raise ValueError("扩展记录损坏")
+        previous = {_check_id(item) for item in ids}
 
     desired: Dict[str, Path] = {}
     for directory in enabled_addon_dirs(profiles_dir, disabled):
         source = Path(directory)
-        try:
-            addon_id = _manifest_meta(source)["addon_id"]
-        except Exception:
-            continue
-        if addon_id:
-            desired[addon_id] = source
+        addon_id = _check_id(_manifest_meta(source)["addon_id"])
+        if addon_id in desired:
+            raise ValueError("多个扩展使用相同的 ID")
+        desired[addon_id] = source
 
+    managed = previous | set(desired)
+    if len({key.casefold() for key in managed}) != len(managed):
+        raise ValueError("扩展 ID 大小写冲突")
     target_root.mkdir(parents=True, exist_ok=True)
-    for addon_id in previous - set(desired):
-        stale = target_root / _addon_dir_name(addon_id)
-        if stale.is_dir():
-            shutil.rmtree(stale, ignore_errors=True)
-
-    synced: List[str] = []
-    for addon_id, source in desired.items():
-        target = target_root / _addon_dir_name(addon_id)
-        try:
-            wanted_version = _manifest_meta(source)["version"]
-            if target.is_dir() and wanted_version and \
-                    _manifest_meta(target)["version"] == wanted_version:
-                synced.append(addon_id)
-                continue
-            incoming = target.with_name(target.name + ".incoming")
-            if incoming.exists():
-                shutil.rmtree(incoming, ignore_errors=True)
-            # Hard-link the payload: each environment keeps its own add-on
-            # folder, but N environments no longer store N copies of uBlock.
-            shutil.copytree(source, incoming, copy_function=_link_or_copy)
-            if target.exists():
-                shutil.rmtree(target, ignore_errors=True)
-            incoming.replace(target)
-            synced.append(addon_id)
-        except Exception:
-            log.debug("extension sync failed for %s", addon_id, exc_info=True)
-
+    if target_root.resolve() != profile.resolve() / "extensions":
+        raise ValueError("扩展目录指向了其他位置")
+    # Both the old and new payloads live outside Firefox's scanned directory.
+    # Never delete old payloads while staging, or touch unmanaged add-ons.
+    work = Path(tempfile.mkdtemp(prefix=".extension-sync-", dir=profile))
+    changes = []
+    keep_for_repair = False
     try:
-        state_path.write_text(
-            json.dumps({"ids": sorted(synced)}, indent=2), encoding="utf-8")
-    except OSError:
-        pass
-    return synced
+        for key in sorted(managed):
+            target = target_root / key
+            source = desired.get(key)
+            if target.is_symlink() or target.resolve() != target_root.resolve() / key:
+                raise ValueError("扩展路径已改变")
+            if target.exists():
+                if _manifest_meta(target)["addon_id"] != key:
+                    raise ValueError("扩展目录与 ID 不符")
+                if source and (target / "manifest.json").samefile(source / "manifest.json"):
+                    continue
+            elif not source:
+                continue
+            incoming = work / "incoming" / key
+            if source:
+                shutil.copytree(source, incoming, copy_function=_link_or_copy)
+            changes.append((key, target, incoming))
+
+        saved = work / "previous"
+        saved.mkdir()
+        applied = []
+        try:
+            for key, target, incoming in changes:
+                old = saved / key
+                if target.exists():
+                    target.rename(old)
+                applied.append((target, old))
+                if key in desired:
+                    incoming.rename(target)
+            if changes or previous != set(desired) or not state_path.exists():
+                write_text_atomic(state_path, json.dumps({"ids": sorted(desired)}, indent=2))
+        except BaseException:
+            keep_for_repair = True
+            for target, old in reversed(applied):
+                if target.exists():
+                    target.rename(work / "incoming" / target.name)
+                if old.exists():
+                    old.rename(target)
+            keep_for_repair = False
+            raise
+    finally:
+        if not keep_for_repair:
+            shutil.rmtree(work, ignore_errors=True)
+    return list(desired)
 
 
 # --------------------------------------------------------------- AMO (store)
@@ -451,12 +485,7 @@ def install_from_amo(profiles_dir: Path, slug: str, *, commit_lock=None) -> Dict
             "dir": str(version_dir.relative_to(root)),
         }
         with commit_lock or nullcontext():
-            if version_dir.is_dir():
-                shutil.rmtree(version_dir)
-            version_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(extracted), str(version_dir))
-            _upsert(root, entry)
-            _prune_versions(version_dir.parent, version_dir)
+            _publish_package(root, extracted, version_dir, entry)
     return _public(entry, root)
 
 
@@ -502,13 +531,38 @@ def import_local(profiles_dir: Path, path_str: str, *, commit_lock=None) -> Dict
             "dir": str(target.relative_to(root)),
         }
         with commit_lock or nullcontext():
-            if target.is_dir():
-                shutil.rmtree(target)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(extracted), str(target))
-            _upsert(root, entry)
-            _prune_versions(target.parent, target)
+            _publish_package(root, extracted, target, entry)
     return _public(entry, root)
+
+
+def _publish_package(root: Path, extracted: Path, target: Path, entry: dict) -> None:
+    _check_id(entry["addon_id"])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.resolve() != root.resolve() / entry["slug"] / target.name:
+        raise ValueError("扩展路径不在扩展库中")
+    old = Path(tempfile.mkdtemp(prefix=".extension-save-", dir=root.parent)) / "old"
+    try:
+        if target.exists():
+            target.rename(old)
+    except OSError:
+        old.parent.rmdir()
+        raise
+    try:
+        extracted.rename(target)
+        _upsert(root, entry)
+    except BaseException:
+        if target.exists():
+            target.rename(extracted)
+        if old.exists():
+            old.rename(target)
+        raise
+    finally:
+        # A backup left by a failed rollback must not be discarded.
+        if not old.exists():
+            old.parent.rmdir()
+    if old.exists():
+        shutil.rmtree(old.parent, ignore_errors=True)
+    _prune_versions(target.parent, target)
 
 
 def remove_extension(profiles_dir: Path, slug: str) -> Dict[str, Any]:
@@ -520,6 +574,7 @@ def remove_extension(profiles_dir: Path, slug: str) -> Dict[str, Any]:
     matched = [item for item in items if item.get("slug") == slug]
     if not matched:
         raise ValueError(f"没有找到扩展 {slug}")
+    _package_directory(root, matched[0])
     _save_registry(root, [item for item in items if item.get("slug") != slug])
     directory = root / _safe_component(slug)
     if directory.is_dir():
@@ -528,6 +583,9 @@ def remove_extension(profiles_dir: Path, slug: str) -> Dict[str, Any]:
 
 
 def _upsert(root: Path, entry: Dict[str, Any]) -> None:
+    _check_id(entry["addon_id"])
     items = [item for item in _load_registry(root) if item.get("slug") != entry["slug"]]
+    if any(item.get("addon_id") == entry["addon_id"] for item in items):
+        raise ValueError("相同 ID 的扩展已存在，请先核对扩展来源")
     items.append(entry)
     _save_registry(root, items)

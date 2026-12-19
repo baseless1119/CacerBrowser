@@ -71,34 +71,61 @@ fn valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 pub fn cache(root: &Path) -> PathBuf {
-    super::storage_root(&root.to_path_buf()).parent().unwrap_or(root).join("runtime-cache")
+    super::storage_root(root).parent().unwrap_or(root).join("runtime-cache")
 }
-/// Remove old `engine-*`, `python-*`, and `local-venv-*` cache folders that
-/// no longer match the current build's manifest or selected Python.
-/// Never touches `downloads`, `updates`, settings files, or active runtimes.
-pub fn prune_stale_caches(root: &Path) -> usize {
-    let Ok(manifest) = manifest(root) else { return 0; };
+/// Read-only. A different install may still need an otherwise inactive cache.
+/// Sizes are logical file lengths, not a promise of recoverable disk space.
+pub fn inactive_caches(root: &Path) -> Result<Vec<serde_json::Value>, String> {
+    let manifest = manifest(root)?;
     let cache_dir = cache(root);
-    let Ok(entries) = fs::read_dir(&cache_dir) else { return 0; };
     let active_engine = engine_dir(root, &manifest);
     let active_python = python_dir(root, &manifest);
     let selected = selected_python(root);
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() { continue; }
+    let mut items = vec![];
+    if !cache_dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(items);
+    }
+    for entry in fs::read_dir(&cache_dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path == active_engine || path == active_python ||
+            selected.as_ref().is_some_and(|sel| sel.starts_with(&path)) {
+            continue;
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue; };
-        let is_managed = name.starts_with("engine-")
-            || name.starts_with("python-")
-            || name.starts_with("local-venv-");
-        if !is_managed { continue; }
-        if path == active_engine || path == active_python { continue; }
-        if selected.as_ref().is_some_and(|sel| sel.starts_with(&path)) { continue; }
-        if fs::remove_dir_all(&path).is_ok() {
-            removed += 1;
+        if !(name.starts_with("engine-") || name.starts_with("python-") || name.starts_with("local-venv-"))
+            || path.is_symlink() || !path.is_dir() {
+            continue;
+        }
+        let Ok(marker) = fs::read_to_string(path.join(".complete")) else { continue; };
+        if !valid_hash(&marker) || !name.contains(&marker[..16]) { continue; }
+        items.push(serde_json::json!({
+            "name": name,
+            "size": logical_size(&path).ok(),
+            "path": path,
+        }));
+    }
+    items.sort_by_key(|row| row["name"].to_string());
+    Ok(items)
+}
+
+fn logical_size(root: &Path) -> std::io::Result<u64> {
+    let mut size = 0_u64;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let meta = dir.symlink_metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { continue; } // reparse point / junction
+        }
+        if meta.is_symlink() { continue; }
+        if meta.is_dir() {
+            for entry in fs::read_dir(dir)? { dirs.push(entry?.path()); }
+        } else if meta.is_file() {
+            size = size.saturating_add(meta.len());
         }
     }
-    removed
+    Ok(size)
 }
 pub fn python_dir(root: &Path, manifest: &Manifest) -> PathBuf {
     cache(root).join(format!("python-{}", &manifest.python.sha256[..16]))
@@ -132,10 +159,27 @@ pub fn selected_python(root: &Path) -> Option<PathBuf> {
     let path = PathBuf::from(fs::read_to_string(cache(root).join("python-path.txt")).ok()?.trim());
     path.is_file().then_some(path)
 }
+fn write_preference(root: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let dir = cache(root);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_nanos();
+    let temp = dir.join(format!(".{name}-{}-{nonce}.tmp", std::process::id()));
+    let mut staged = File::create_new(&temp).map_err(|e| e.to_string())?;
+    let result = (|| -> std::io::Result<()> {
+        staged.write_all(bytes)?;
+        staged.sync_all()?;
+        drop(staged);
+        fs::rename(&temp, dir.join(name))
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(temp);
+        return Err(format!("无法保存 {name}，原设置已保留。{err}"));
+    }
+    Ok(())
+}
 pub fn save_selected_python(root: &Path, executable: &Path) -> Result<(), String> {
-    fs::create_dir_all(cache(root)).map_err(|e| e.to_string())?;
-    fs::write(cache(root).join("python-path.txt"), executable.to_string_lossy().as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_preference(root, "python-path.txt", executable.to_string_lossy().as_bytes())?;
     super::reset_python_cache();
     Ok(())
 }
@@ -209,7 +253,7 @@ pub fn python_minor_version(python: &Path) -> Result<(u32, u32, String), String>
 }
 pub fn select_python(root: &Path, path: &str) -> Result<PathBuf, String> {
     let executable = resolve_python_input(path)?;
-    if let Err(missing) = missing_dependencies(&executable, &super::code_root(&root.to_path_buf()), Duration::from_secs(20)) {
+    if let Err(missing) = missing_dependencies(&executable, &super::code_root(root), Duration::from_secs(20)) {
         return Err(format!("该 Python 缺少运行依赖（{missing}），请点「一键安装依赖」复用此 Python 自动配置"));
     }
     save_selected_python(root, &executable)?;
@@ -336,7 +380,7 @@ pub fn setup_local_python(root: &Path, input_path: Option<&str>, proxy: &str) ->
         None => super::best_local_python(root)
             .ok_or("未自动检测到本机 Python，请先选择本地 Python 目录或手动安装")?,
     };
-    let code = super::code_root(&root.to_path_buf());
+    let code = super::code_root(root);
     progress("正在检查本机 Python 版本…", 0, 0);
     let (major, minor, full_version) = python_minor_version(&base_python)?;
     if major != 3 || minor < 10 {
@@ -388,7 +432,7 @@ pub fn setup_local_python(root: &Path, input_path: Option<&str>, proxy: &str) ->
                 "正在初始化 pip",
             ).map_err(|e| format!("初始化 pip 失败：{e}"))?;
         }
-        let settings = download_settings(root);
+        let settings = download_settings(root)?;
         let explicit_proxy = if proxy.trim().is_empty() { settings.proxy } else { proxy.to_string() };
         let system = crate::task::system_proxy_url();
         let mut routes: Vec<(Option<&str>, Option<&str>, String, String)> = Vec::new();
@@ -517,13 +561,36 @@ fn digest_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct DownloadSettings {
     pub proxy: String,
     pub mirror: String,
 }
-pub fn download_settings(root: &Path) -> DownloadSettings {
-    fs::read(cache(root).join("download-settings.json")).ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+pub fn download_settings(root: &Path) -> Result<DownloadSettings, String> {
+    let path = cache(root).join("download-settings.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DownloadSettings::default()),
+        Err(e) => return Err(format!("无法读取管理器下载设置，已保留原文件。{e}")),
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|_| format!("下载设置格式异常，请先核对并备份 {}", path.display()))
+}
+#[derive(Deserialize)]
+pub struct DownloadChange {
+    pub proxy: String,
+    pub mirror: Option<String>,
+}
+pub fn update_download_settings(root: &Path, change: DownloadChange) -> Result<(), String> {
+    let dir = cache(root);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options().read(true).write(true).create(true).truncate(false)
+        .open(dir.join("download-settings.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|_| "其他窗口正在保存下载设置，请重试")?;
+    let mut settings = download_settings(root)?;
+    settings.proxy = change.proxy;
+    if let Some(value) = change.mirror { settings.mirror = value; }
+    save_download_settings(root, &settings)
 }
 pub fn save_download_settings(root: &Path, settings: &DownloadSettings) -> Result<(), String> {
     if !settings.proxy.trim().is_empty() {
@@ -535,9 +602,7 @@ pub fn save_download_settings(root: &Path, settings: &DownloadSettings) -> Resul
             return Err("镜像需为 HTTPS 前缀，不含查询参数或片段".into());
         }
     }
-    fs::create_dir_all(cache(root)).map_err(|e| e.to_string())?;
-    fs::write(cache(root).join("download-settings.json"),
-        serde_json::to_vec(settings).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    write_preference(root, "download-settings.json", &serde_json::to_vec(settings).map_err(|e| e.to_string())?)
 }
 fn asset_filename(asset: &Asset) -> Option<String> {
     let url = reqwest::Url::parse(&asset.url).ok()?;
@@ -653,7 +718,7 @@ pub(crate) fn download(root: &Path, asset: &Asset, proxy: &str, name: &str) -> R
             return Ok(manual);
         }
     }
-    let settings = download_settings(root);
+    let settings = download_settings(root)?;
     let proxy = if proxy.trim().is_empty() { settings.proxy } else { proxy.to_string() };
     let system = crate::task::system_proxy_url();
     let mut routes: Vec<crate::downloader::Route> = Vec::new();
@@ -856,20 +921,63 @@ pub fn guide(root: &Path) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use zip::write::SimpleFileOptions;
+pub(crate) mod test_support {
+    use super::cache;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex, MutexGuard};
 
-    struct TestDir(PathBuf);
+    // Only tests sharing the process-wide runtime TASK need serialization.
+    // Lock outside operation() so the nested busy check still exercises it.
+    pub fn task_guard() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub struct TestDir(pub PathBuf);
     impl TestDir {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("cacer-runtime-test-{}-{}", std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-            fs::create_dir_all(&path).unwrap();
+        pub fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "cacer-runtime-test-{}-{}-{}", std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            // A bare directory is treated as an installed app and would use
+            // the user's real runtime cache, even when TEMP is redirected.
+            fs::create_dir(&path).unwrap();
+            fs::create_dir(path.join("core")).unwrap();
+            fs::write(path.join("core/cli.py"), "").unwrap();
+            assert_eq!(cache(&path), path.join("runtime-cache"));
             Self(path)
         }
     }
     impl Drop for TestDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{task_guard, TestDir};
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn test_projects_do_not_share_runtime_settings_or_cache() {
+        let first = TestDir::new();
+        let second = TestDir::new();
+        let first_cache = cache(&first.0);
+        let second_cache = cache(&second.0);
+        assert_ne!(first_cache, second_cache);
+        let python = first_cache.join("local-venv-example/Scripts/python.exe");
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(&python, b"test").unwrap();
+        save_selected_python(&first.0, &python).unwrap();
+        save_download_settings(&first.0, &DownloadSettings::default()).unwrap();
+        assert_eq!(selected_python(&first.0), Some(python));
+        assert!(!second_cache.join("python-path.txt").exists());
+        assert!(!second_cache.join("download-settings.json").exists());
+    }
+
     fn archive(path: &Path, name: &str, bytes: &[u8]) {
         let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
         writer.start_file(name, SimpleFileOptions::default()).unwrap();
@@ -878,6 +986,7 @@ mod tests {
     }
     #[test]
     fn extraction_rejects_windows_and_parent_paths() {
+        let _task = task_guard();
         let dir = TestDir::new();
         for name in ["../escape", "C:/escape", "fonts/file:stream", "fonts\\escape"] {
             let zip = dir.0.join("bad.zip");
@@ -888,6 +997,7 @@ mod tests {
     }
     #[test]
     fn extraction_checks_size_and_crc() {
+        let _task = task_guard();
         let dir = TestDir::new();
         let zip = dir.0.join("good.zip");
         archive(&zip, "fonts/font.ttf", b"font");
@@ -898,6 +1008,7 @@ mod tests {
     }
     #[test]
     fn cancellation_and_busy_are_reset_for_retry() {
+        let _task = task_guard();
         assert!(operation(|| {
             assert!(operation(|| Ok(())).is_err());
             cancel();
@@ -908,9 +1019,8 @@ mod tests {
     }
     #[test]
     fn cached_font_install_is_verified_and_atomic() {
+        let _task = task_guard();
         let dir = TestDir::new();
-        fs::create_dir_all(dir.0.join("core")).unwrap();
-        fs::write(dir.0.join("core/cli.py"), "").unwrap();
         let runtime = dir.0.join("runtime");
         fs::create_dir_all(runtime.join("camoufox")).unwrap();
         fs::write(runtime.join("camoufox/camoufox.exe"), "engine").unwrap();
@@ -944,6 +1054,7 @@ mod tests {
     }
     #[test]
     fn arbitrary_download_hosts_are_rejected() {
+        let _task = task_guard();
         let dir = TestDir::new();
         let asset = Asset { sha256: "a".repeat(64), size: 4, unpacked_size: 4,
             url: "https://example.com/payload.zip".into() };
@@ -960,13 +1071,35 @@ mod tests {
         }
         let settings = DownloadSettings { proxy: "socks5://127.0.0.1:1080".into(), mirror: "https://example.com/cache".into() };
         save_download_settings(&dir.0, &settings).unwrap();
-        assert_eq!(download_settings(&dir.0).mirror, settings.mirror);
+        assert_eq!(download_settings(&dir.0).unwrap().mirror, settings.mirror);
+        update_download_settings(&dir.0, DownloadChange { proxy: String::new(), mirror: None }).unwrap();
+        let updated = download_settings(&dir.0).unwrap();
+        assert!(updated.proxy.is_empty());
+        assert_eq!(updated.mirror, settings.mirror);
         save_download_settings(&dir.0, &DownloadSettings::default()).unwrap();
-        assert!(download_settings(&dir.0).proxy.is_empty());
-        assert!(download_settings(&dir.0).mirror.is_empty());
+        assert!(download_settings(&dir.0).unwrap().proxy.is_empty());
+        assert!(download_settings(&dir.0).unwrap().mirror.is_empty());
+    }
+    #[test]
+    fn invalid_or_busy_preferences_are_preserved() {
+        let dir = TestDir::new();
+        let cache = cache(&dir.0);
+        fs::create_dir_all(&cache).unwrap();
+        let file = cache.join("download-settings.json");
+        fs::write(&file, "{").unwrap();
+        let change = || DownloadChange { proxy: String::new(), mirror: None };
+        assert!(download_settings(&dir.0).is_err());
+        assert!(update_download_settings(&dir.0, change()).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+        fs::write(&file, "{}").unwrap();
+        let lock = File::options().read(true).write(true).open(cache.join("download-settings.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(update_download_settings(&dir.0, change()).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "{}");
     }
     #[test]
     fn mirror_responses_still_require_the_original_digest() {
+        let _task = task_guard();
         use std::net::TcpListener;
         let dir = TestDir::new();
         let asset = Asset { sha256: format!("{:x}", Sha256::digest(b"good")), size: 4, unpacked_size: 4,
@@ -978,7 +1111,7 @@ mod tests {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut request = [0u8; 4096];
-                socket.read(&mut request).unwrap();
+                assert!(socket.read(&mut request).unwrap() > 0);
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").unwrap();
                 socket.write_all(body).unwrap();
             });
@@ -1026,9 +1159,8 @@ mod tests {
     }
     #[test]
     fn manual_named_archive_and_import_archive_reuse_verified_zips() {
+        let _task = task_guard();
         let dir = TestDir::new();
-        fs::create_dir_all(dir.0.join("core")).unwrap();
-        fs::write(dir.0.join("core/cli.py"), "").unwrap();
         let runtime_dir = dir.0.join("runtime");
         fs::create_dir_all(runtime_dir.join("camoufox")).unwrap();
         fs::write(runtime_dir.join("camoufox/camoufox.exe"), "engine").unwrap();
@@ -1075,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_stale_caches_keeps_active_and_removes_old_dirs() {
+    fn cache_inventory_never_removes_other_versions_or_unmarked_directories() {
         let dir = TestDir::new();
         let runtime_dir = dir.0.join("runtime");
         fs::create_dir_all(&runtime_dir).unwrap();
@@ -1109,13 +1241,19 @@ mod tests {
         fs::write(&active_py, "py").unwrap();
         save_selected_python(&dir.0, &active_py).unwrap();
 
-        let removed = prune_stale_caches(&dir.0);
-        assert_eq!(removed, 3);
+        let marked = c.join(format!("python-{}", "d".repeat(16)));
+        fs::create_dir(&marked).unwrap();
+        fs::write(marked.join(".complete"), "d".repeat(64)).unwrap();
+        fs::write(marked.join("demo"), "abc").unwrap();
+        let items = inactive_caches(&dir.0).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["size"], 67);
+        assert!(marked.join("demo").exists());
         assert!(active_engine.is_dir());
         assert!(active_venv.is_dir());
         assert!(downloads.is_dir());
-        assert!(!stale_engine.exists());
-        assert!(!stale_python.exists());
-        assert!(!stale_venv.exists());
+        assert!(stale_engine.exists());
+        assert!(stale_python.exists());
+        assert!(stale_venv.exists());
     }
 }

@@ -2,12 +2,21 @@ import { useCallback, useRef, useState } from "react";
 import { cleanError } from "../constants";
 import type { ConfirmOptions, ConfirmResult, DialogTone, MessageOptions, PromptOptions, ToastItem } from "../Dialog";
 
-/// Centralized imperative controllers for top-layer Message, Confirm, Prompt
-/// dialogs and floating Toasts. Keeps App.tsx uncluttered.
+type DialogEntry = { id: number } & (
+  | { kind: "message"; options: MessageOptions; resolve: () => void }
+  | { kind: "confirm"; options: ConfirmOptions; resolve: (result: ConfirmResult) => void }
+  | { kind: "prompt"; options: PromptOptions; resolve: (values: Record<string, string> | null) => void }
+);
+
 export function useDialogs() {
-  const [messageModal, setMessageModal] = useState<{ options: MessageOptions; resolve: () => void } | null>(null);
-  const [confirmModal, setConfirmModal] = useState<{ options: ConfirmOptions; resolve: (res: ConfirmResult) => void } | null>(null);
-  const [promptModal, setPromptModal] = useState<{ options: PromptOptions; resolve: (values: Record<string, string> | null) => void } | null>(null);
+  // A late failure in a background task must never replace an unanswered dialog.
+  const [queue, setQueue] = useState<DialogEntry[]>([]);
+  const nextId = useRef(0);
+  const current = queue[0];
+  const messageModal = current?.kind === "message" ? current : null;
+  const confirmModal = current?.kind === "confirm" ? current : null;
+  const promptModal = current?.kind === "prompt" ? current : null;
+  const dismiss = (id: number) => setQueue((old) => old.filter((entry) => entry.id !== id));
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(0);
   const lastPollError = useRef<{ text: string; at: number }>({ text: "", at: 0 });
@@ -34,7 +43,8 @@ export function useDialogs() {
   }, []);
 
   const showMessage = useCallback((options: MessageOptions): Promise<void> => {
-    return new Promise((resolve) => setMessageModal({ options, resolve }));
+    const id = ++nextId.current;
+    return new Promise((resolve) => setQueue((old) => [...old, { kind: "message", id, options, resolve }]));
   }, []);
 
   const showError = useCallback((err: unknown, title = "操作失败") => {
@@ -42,11 +52,13 @@ export function useDialogs() {
   }, [showMessage]);
 
   const showConfirm = useCallback((options: ConfirmOptions): Promise<ConfirmResult> => {
-    return new Promise((resolve) => setConfirmModal({ options, resolve }));
+    const id = ++nextId.current;
+    return new Promise((resolve) => setQueue((old) => [...old, { kind: "confirm", id, options, resolve }]));
   }, []);
 
   const showPrompt = useCallback((options: PromptOptions): Promise<Record<string, string> | null> => {
-    return new Promise((resolve) => setPromptModal({ options, resolve }));
+    const id = ++nextId.current;
+    return new Promise((resolve) => setQueue((old) => [...old, { kind: "prompt", id, options, resolve }]));
   }, []);
 
   return {
@@ -64,19 +76,19 @@ export function useDialogs() {
     closeMessage: () => {
       if (!messageModal) return;
       const { resolve } = messageModal;
-      setMessageModal(null);
+      dismiss(messageModal.id);
       resolve();
     },
     resolveConfirm: (result: ConfirmResult) => {
       if (!confirmModal) return;
       const { resolve } = confirmModal;
-      setConfirmModal(null);
+      dismiss(confirmModal.id);
       resolve(result);
     },
     resolvePrompt: (values: Record<string, string> | null) => {
       if (!promptModal) return;
       const { resolve } = promptModal;
-      setPromptModal(null);
+      dismiss(promptModal.id);
       resolve(values);
     },
   };

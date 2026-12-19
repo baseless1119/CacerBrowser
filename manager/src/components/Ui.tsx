@@ -220,8 +220,9 @@ export function NodePicker({
   onChange: (value: string) => void;
 }) {
   const [filter, setFilter] = useState("");
+  const canFilter = nodes.length > 10 && !disabled;
   const { matched, others } = useMemo(() => {
-    const q = filter.trim().toLowerCase();
+    const q = canFilter ? filter.trim().toLowerCase() : "";
     const list = q
       ? nodes.filter((n) => `${n.name} ${n.type}`.toLowerCase().includes(q))
       : nodes;
@@ -232,13 +233,13 @@ export function NodePicker({
       else rest.push(n);
     }
     return { matched: hit, others: rest };
-  }, [nodes, filter, country]);
+  }, [nodes, filter, country, canFilter]);
 
   const allFiltered = useMemo(() => [...matched, ...others], [matched, others]);
 
   return (
     <div className="node-picker">
-      {nodes.length > 10 && !disabled && (
+      {canFilter && (
         <input
           type="text"
           className="node-filter-input"
@@ -247,7 +248,7 @@ export function NodePicker({
           placeholder={`筛选节点（共 ${nodes.length} 个，如 日本 / HK / IEPL）…`}
         />
       )}
-      {!disabled && matched.length > 0 && !filter.trim() && (
+      {!disabled && matched.length > 0 && (!canFilter || !filter.trim()) && (
         <div className="node-recommend-bar">
           <span className="node-recommend-label">匹配当前地区</span>
           {matched.slice(0, 3).map((n) => (

@@ -20,12 +20,14 @@ export const COUNTRY_OPTIONS = [
 export const OS_LABELS: Record<string, string> = { windows: "Windows", macos: "macOS", linux: "Linux" };
 export const OS_ICONS: Record<string, string> = { windows: "▣", macos: "●", linux: "◆" };
 
-export type View = "overview" | "environments" | "proxy" | "extensions" | "downloads" | "history" | "fonts" | "settings";
+export type View = "overview" | "environments" | "proxy" | "extensions" | "downloads" | "history" | "fonts" | "settings" | "recovery" | "tasks";
 export type SettingsTab = "data" | "runtime" | "about";
 
 export const VIEW_LABEL: Record<View, string> = {
   overview: "总览",
   environments: "浏览器环境",
+  recovery: "回收站与快照",
+  tasks: "任务",
   proxy: "代理管理",
   extensions: "扩展中心",
   downloads: "下载记录",
@@ -34,7 +36,11 @@ export const VIEW_LABEL: Record<View, string> = {
   settings: "设置",
 };
 
-export const EVENT_LABEL: Record<string, string> = { launch: "启动", stop: "停止", closed: "关闭窗口" };
+export const EVENT_LABEL: Record<string, string> = {
+  launch: "启动（旧版）", requested: "已请求启动", ready: "窗口已就绪", failed: "启动失败",
+  extension_failed: "扩展同步失败", network_failed: "网络准备失败",
+  cancelled: "取消启动", timeout: "等待超时", stop: "已停止", closed: "关闭窗口", interrupted: "异常退出",
+};
 export const EXT_SOURCE_LABEL: Record<string, string> = { engine: "引擎内置", amo: "官方商店", local: "本地导入" };
 
 export const CREATE_PRESETS = [
@@ -56,6 +62,8 @@ export function formatUsers(count: number): string {
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes >= 1024 ** 4) return `${(bytes / 1024 ** 4).toFixed(1)} TB`;
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
@@ -77,7 +85,11 @@ export function inlineNote(note: string): string {
 
 export function cleanError(err: unknown): string {
   const text = String(err ?? "").trim();
-  return text.replace(/^Error:\s*/i, "") || "操作失败";
+  return text.replace(/^Error:\s*/i, "")
+    .replace(/\b(https?|socks[45]h?):\/\/[^\s"'<>\u3000-\u303f\uff00-\uffef]+/gi,
+      (_, scheme: string) => scheme + "://[地址已隐藏]")
+    .replace(/(?:[^\s:@/]+):[^\s@/]+@(?=[^\s@/]+)/g, "[凭据已隐藏]@")
+    .replace(/\b(token|password|secret|api_key)=([^\s&]+)/gi, "$1=***") || "操作失败";
 }
 
 const PREF_KEY = "cacer:last-create-prefs";

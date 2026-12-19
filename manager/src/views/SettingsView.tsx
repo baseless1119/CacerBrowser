@@ -1,8 +1,35 @@
-import { useEffect, useState } from "react";
-import type { DataOverview, EnvironmentCheck, UpdateInfo } from "../api";
-import { formatSize, formatStamp, type SettingsTab } from "../constants";
+import { useEffect, useRef, useState } from "react";
+import { inactiveCaches, type CacheEntry, type DataOverview, type EnvironmentCheck, type UpdateInfo } from "../api";
+import { cleanError, formatSize, formatStamp, type SettingsTab } from "../constants";
 import InfoTip from "../InfoTip";
 import { EnvChecks, FieldLabel, PendingButton, SectionTitle, type EnvCardAction } from "../components/Ui";
+
+function CacheSummary({ reveal }: { reveal: (path: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [rows, setRows] = useState<CacheEntry[] | null>(null);
+  const [error, setError] = useState("");
+  async function inspect() {
+    setBusy(true);
+    setError("");
+    try { setRows(await inactiveCaches()); }
+    catch (e) { setRows(null); setError(cleanError(e)); }
+    finally { setBusy(false); }
+  }
+  return (
+    <div className="cache-summary">
+      <PendingButton className="secondary" idle={rows ? "重新统计缓存" : "查看其他版本的缓存"} pending="正在统计…"
+        busy={busy} disabled={busy} onClick={inspect} />
+      {error && <p role="alert">{error}</p>}
+      {rows && <p>{rows.length ? "仅列出当前版本未选用的缓存。其他版本可能仍在使用，文件大小含共享文件。" : "没有检测到其他版本的完整缓存。"}</p>}
+      {rows?.map((entry) => (
+        <div key={entry.name} className="sub-row">
+          <div className="sub-info"><strong>{entry.name}</strong><span>{entry.size === null ? "大小未知" : formatSize(entry.size)}</span></div>
+          <button className="secondary" onClick={() => reveal(entry.path)}>打开目录</button>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export default function SettingsView(props: {
   tab: SettingsTab;
@@ -38,41 +65,48 @@ export default function SettingsView(props: {
   onOpenFonts: () => void;
   onRecheckEnv: () => void;
   downloadProxy: string;
-  onSaveDownloadProxy: (proxy: string) => Promise<void>;
+  onSaveDownloadProxy: (proxy: string) => Promise<boolean>;
   onTestDownloadProxy: (proxy: string) => Promise<{ ok: boolean; text: string }>;
-  onResetProxy: () => void;
   onCopyGuide: () => void;
   onDownloadStandalone: () => void;
 }) {
   const [proxyDraft, setProxyDraft] = useState(props.downloadProxy);
   const [proxyTesting, setProxyTesting] = useState(false);
-  const [proxySaving, setProxySaving] = useState(false);
+  const proxySaving = props.busy.has("download-preferences");
+  const changed = useRef(false);
+  const request = useRef(0);
   const [proxyHint, setProxyHint] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
-    setProxyDraft(props.downloadProxy);
+    if (!changed.current) setProxyDraft(props.downloadProxy);
   }, [props.downloadProxy]);
+  useEffect(() => {
+    ++request.current;
+    setProxyTesting(false);
+    setProxyHint(null);
+  }, [proxyDraft, props.tab]);
 
   async function testDraftProxy() {
     if (!proxyDraft.trim() || proxyTesting) return;
+    const seq = ++request.current;
     setProxyTesting(true);
     setProxyHint(null);
     try {
-      setProxyHint(await props.onTestDownloadProxy(proxyDraft.trim()));
+      const hint = await props.onTestDownloadProxy(proxyDraft.trim());
+      if (seq === request.current) setProxyHint(hint);
     } finally {
-      setProxyTesting(false);
+      if (seq === request.current) setProxyTesting(false);
     }
   }
 
-  async function saveDraftProxy() {
-    if (proxySaving) return;
-    setProxySaving(true);
-    try {
-      await props.onSaveDownloadProxy(proxyDraft.trim());
-      setProxyHint(proxyDraft.trim() ? { ok: true, text: "已保存下载代理" } : null);
-    } finally {
-      setProxySaving(false);
+  async function saveDraftProxy(value = proxyDraft.trim()) {
+    if (proxySaving || proxyTesting) return;
+    const saved = await props.onSaveDownloadProxy(value);
+    if (saved) {
+      changed.current = false;
+      setProxyDraft(value);
     }
+    setProxyHint(saved ? { ok: true, text: value ? "已保存管理器下载网络" : "已清除下载代理" } : { ok: false, text: "未保存，请核对配置" });
   }
   return (
     <>
@@ -103,7 +137,7 @@ export default function SettingsView(props: {
       {props.tab === "data" && (
         <>
           <section className="panel panel-pad">
-            <SectionTitle tip="所有环境、订阅与设置均保存在此目录，可直接整目录备份或迁移。">
+            <SectionTitle tip="此目录保存环境、订阅、设置、回收站和快照。手动复制前请先关闭浏览器。">
               数据目录
             </SectionTitle>
             <div className="path-picker-row">
@@ -113,12 +147,14 @@ export default function SettingsView(props: {
           </section>
 
           <section className="panel panel-pad">
-            <SectionTitle tip={"全量备份 (.zip)：打包全部环境、订阅与设置。\n身份包 (.sfx)：单环境导入导出，不覆盖已有环境。"}>
+            <SectionTitle tip={"全量备份包含在用环境、订阅、扩展、设置及启动记录，跳过回收站、快照和旧版留存资料。\n身份包只包含单个环境，导入时不会覆盖已有环境。"}>
               备份与迁移
             </SectionTitle>
             <div className="settings-actions">
               <PendingButton className="primary" onClick={props.onExportAll} disabled={props.busy.size > 0} busy={props.busy.has("export-all")} idle="导出全部数据 (.zip)" pending="导出中…" />
-              <PendingButton className="secondary" onClick={props.onImportAll} disabled={props.busy.size > 0} busy={props.busy.has("import-all")} idle="导入全部数据 (.zip)" pending="导入中…" />
+              <PendingButton className="secondary" onClick={props.onImportAll} disabled={props.busy.size > 0}
+                busy={props.busy.has("import-all") || props.busy.has("preview-restore")} idle="导入全部数据 (.zip)"
+                pending={props.busy.has("preview-restore") ? "正在检查备份…" : "导入中…"} />
               <PendingButton className="secondary" onClick={props.onImportIdentityFile} disabled={props.busy.size > 0} busy={props.busy.has("import-file")} idle="导入身份包 (.sfx)" pending="导入中…" />
             </div>
             {props.dataInfo && props.dataInfo.packs.length > 0 && (
@@ -175,23 +211,24 @@ export default function SettingsView(props: {
             <button className="secondary" onClick={props.onOpenFonts}>管理字体库</button>
             <button className="secondary" disabled={props.runtimeBusy} onClick={props.onRecheckEnv}>重新检查</button>
           </div>
+          <CacheSummary reveal={props.onRevealPack} />
 
           <div className="section-spacer" />
           <SectionTitle tip="用于下载独立运行时、配套字体与软件更新。留空时自动尝试内置镜像和 Windows 系统代理。">
-            下载代理
+            管理器下载网络
           </SectionTitle>
           <div className="path-picker-row">
             <input
               value={proxyDraft}
-              onChange={(e) => { setProxyDraft(e.target.value); setProxyHint(null); }}
+              onChange={(e) => { changed.current = true; setProxyDraft(e.target.value); setProxyHint(null); }}
               placeholder="留空则自动使用内置镜像 / 系统代理（例如 http://127.0.0.1:7890）"
-              disabled={props.runtimeBusy || props.updateBusy || proxyTesting || proxySaving}
+              disabled={props.runtimeBusy || props.updateBusy || proxySaving}
             />
             <PendingButton
               type="button"
               className="secondary"
               busy={proxyTesting}
-              disabled={!proxyDraft.trim() || props.runtimeBusy || props.updateBusy}
+              disabled={!proxyDraft.trim() || props.runtimeBusy || props.updateBusy || proxySaving}
               onClick={() => void testDraftProxy()}
               idle="测试代理"
               pending="检测中…"
@@ -200,7 +237,7 @@ export default function SettingsView(props: {
               type="button"
               className="primary"
               busy={proxySaving}
-              disabled={props.runtimeBusy || props.updateBusy || proxyDraft.trim() === props.downloadProxy}
+              disabled={props.runtimeBusy || props.updateBusy || proxyTesting || proxyDraft.trim() === props.downloadProxy}
               onClick={() => void saveDraftProxy()}
               idle="保存"
               pending="保存中…"
@@ -209,8 +246,8 @@ export default function SettingsView(props: {
               <button
                 type="button"
                 className="secondary"
-                disabled={props.runtimeBusy || props.updateBusy}
-                onClick={() => { setProxyDraft(""); setProxyHint(null); props.onResetProxy(); }}
+                disabled={props.runtimeBusy || props.updateBusy || proxyTesting || proxySaving}
+                onClick={() => void saveDraftProxy("")}
               >
                 清除
               </button>

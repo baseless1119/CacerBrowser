@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ProxyNode, ProxySource } from "../api";
 import { COUNTRY_OPTIONS, OS_OPTIONS } from "../constants";
 import { FieldLabel, NodePicker, PendingButton, SectionTitle } from "./Ui";
@@ -52,18 +52,27 @@ export function IdentityFormFields({
 }) {
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyResult, setProxyResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const request = useRef(0);
+  useEffect(() => {
+    request.current++;
+    setTestingProxy(false);
+    setProxyResult(null);
+    return () => { request.current++; };
+  }, [data.proxy_server, netChoice, locked]);
 
   async function runProxyTest() {
     if (!onTestProxy || !data.proxy_server.trim() || testingProxy) return;
+    const seq = ++request.current;
     setTestingProxy(true);
     setProxyResult(null);
     try {
       const normalized = data.proxy_server.includes("://")
         ? data.proxy_server.trim()
         : `http://${data.proxy_server.trim()}`;
-      setProxyResult(await onTestProxy(normalized));
+      const result = await onTestProxy(normalized);
+      if (seq === request.current) setProxyResult(result);
     } finally {
-      setTestingProxy(false);
+      if (seq === request.current) setTestingProxy(false);
     }
   }
   return (
@@ -106,7 +115,7 @@ export function IdentityFormFields({
 
       <section className="edit-section form-net-section">
         <SectionTitle tip={locked ? "运行中不可修改网络方式，请先停止浏览器。" : "未写协议时默认按 HTTP 处理，支持 socks5://。"}>
-          网络方式
+          此环境的网络
         </SectionTitle>
         <div className="seg">
           {([["direct", "直连"], ["sub", "订阅节点"], ["custom", "手动代理"]] as const).map(([value, label]) => (
@@ -123,6 +132,12 @@ export function IdentityFormFields({
         </div>
         {netChoice === "sub" && (
           <div className="grid">
+            {!locked && data.proxy_source && !sources.some((s) => s.name === data.proxy_source) && (
+              <div className="wide proxy-check-result bad">尚未找到原订阅，请检查来源或重新选择。</div>
+            )}
+            {!locked && data.proxy_node && nodes.length > 0 && !nodes.some((n) => n.name === data.proxy_node) && (
+              <div className="wide proxy-check-result bad">原节点已失效，请重新选择后保存。</div>
+            )}
             {proxyCoreFound === false && (
               <div className="wide proxy-check-result bad" style={{ justifyContent: "space-between" }}>
                 <span>! 未检测到 mihomo 内核，使用订阅节点启动前需先配置内核。</span>
@@ -183,6 +198,7 @@ export function IdentityFormFields({
                 <label className="wide">
                   <span>节点</span>
                   <NodePicker
+                    key={data.proxy_source}
                     nodes={nodes}
                     value={data.proxy_node}
                     country={data.country}

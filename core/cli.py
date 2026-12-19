@@ -21,7 +21,6 @@ success, 1 on error (message in {"error": ...}).
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import shutil
@@ -36,10 +35,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from .fsutil import write_text_atomic
+from .fsutil import file_lock, write_bytes_atomic, write_text_atomic
+from . import archives, recovery
+from .instances import (
+    _kill_tree, _pid_alive, _process_snapshot, _process_start_time,
+    profile_busy, read_marker, same_instance,
+)
 from .identity import Identity, create_identity, next_sort_order
 from .launcher import build_launch_options, host_downloads_dir
 from .extensions import (
+    ExtensionSyncError,
     import_local as import_extension,
     install_from_amo,
     list_extensions,
@@ -73,33 +78,8 @@ def _mutation_lock(profiles_dir: Path):
     otherwise interleave (e.g. create + reorder). Reads never take this lock.
     """
     data_root = Path(profiles_dir).expanduser().resolve().parent
-    data_root.mkdir(parents=True, exist_ok=True)
-    path = data_root / ".shadowfox.lock"
-    handle = open(path, "a+b")
-    locked = False
-    try:
-        if os.name == "nt":
-            import msvcrt
-            deadline = time.time() + 60
-            while True:
-                handle.seek(0)
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    locked = True
-                    break
-                except OSError:
-                    if time.time() >= deadline:
-                        raise ValueError("另一个操作正在进行，请稍后重试")
-                    time.sleep(0.2)
+    with file_lock(data_root / ".shadowfox.lock"):
         yield
-    finally:
-        if locked:
-            try:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-        handle.close()
 
 
 def migrate_legacy_profiles(profiles_dir: Path) -> None:
@@ -116,7 +96,8 @@ def migrate_legacy_profiles(profiles_dir: Path) -> None:
             if (child / "identity.json").is_file():
                 return
     legacy = target.parent.parent / "profiles"
-    if target.parent.name != "data" or legacy.resolve() == target or not legacy.is_dir():
+    if (target.name != "profiles" or target.parent.name != "data"
+            or legacy.resolve() == target or not legacy.is_dir()):
         return
     target.mkdir(parents=True, exist_ok=True)
     moved = 0
@@ -145,96 +126,6 @@ def _runtime_path(profiles_dir: Path, identity_id: str) -> Path:
     return profiles_dir / identity_id / "runtime.json"
 
 
-def _process_snapshot() -> Optional[Set[int]]:
-    """All live PIDs in ONE tasklist call.
-
-    `list` used to run tasklist once per identity; with a few environments
-    that was several processes every polling tick. One snapshot answers every
-    liveness check for the whole command.
-    """
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except Exception:
-        return None
-    # A failed or empty tasklist run must not look like "no processes exist":
-    # every live identity would be pruned in one tick, releasing the proxy
-    # listener under an open browser and leaving every page hanging.
-    if out.returncode != 0:
-        return None
-    pids: Set[int] = set()
-    for line in out.stdout.splitlines():
-        row = next(csv.reader([line]), [])
-        if len(row) >= 2 and row[1].strip().isdigit():
-            pids.add(int(row[1]))
-    return pids or None
-
-
-def _process_start_time(pid: int) -> Optional[int]:
-    """Creation timestamp of a live process (Windows), or None if unknown.
-
-    Used to distinguish "our helper is still running" from "the OS reused that
-    PID for an unrelated process", which a bare pid check cannot do.
-    """
-    if os.name != "nt" or pid <= 0:
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class FileTime(ctypes.Structure):
-            _fields_ = [
-                ("dwLowDateTime", wintypes.DWORD),
-                ("dwHighDateTime", wintypes.DWORD),
-            ]
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
-        if not handle:
-            return None
-        try:
-            created = FileTime()
-            exited = FileTime()
-            kernel = FileTime()
-            user = FileTime()
-            ok = kernel32.GetProcessTimes(
-                handle, ctypes.byref(created), ctypes.byref(exited),
-                ctypes.byref(kernel), ctypes.byref(user),
-            )
-            if not ok:
-                return None
-            return (created.dwHighDateTime << 32) | created.dwLowDateTime
-        finally:
-            kernel32.CloseHandle(handle)
-    except Exception:
-        return None
-
-
-def _pid_alive(pid: int, snapshot: Optional[Set[int]] = None) -> bool:
-    if pid <= 0:
-        return False
-    alive = snapshot if snapshot is not None else _process_snapshot()
-    if alive is not None:
-        return pid in alive
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if out.returncode != 0:
-            # Cannot verify liveness: assume alive. Declaring a live helper
-            # dead releases its proxy listener and hangs its browser.
-            return True
-        return str(pid) in out.stdout
-    except Exception:
-        return True
-
-
 def _release_proxy(profiles_dir: Path, identity_id: str, state: Optional[Dict[str, Any]]) -> None:
     """Drop this identity's shared-core listener (best effort)."""
     try:
@@ -243,41 +134,81 @@ def _release_proxy(profiles_dir: Path, identity_id: str, state: Optional[Dict[st
         pass
 
 
+def _marker_guard(profiles_dir: Path, identity_id: str):
+    # Keep the lock outside an environment that can be moved to the recycle bin.
+    key = recovery.check_id(identity_id)
+    return file_lock(profiles_dir.parent / ".instances" / f"{key}.lock", timeout=8)
+
+
 def runtime_state(
         profiles_dir: Path,
         identity_id: str,
         snapshot: Optional[Set[int]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """The running-instance record, or None. Stale files (dead pid) are pruned."""
+    """An unverifiable instance must not look stopped to a destructive operation."""
     path = _runtime_path(profiles_dir, identity_id)
-    if not path.exists():
+    unknown = {"status": "unknown"}
+    state = read_marker(path)
+    if state is None:
+        return unknown if profile_busy(path.parent) else None
+    if state["status"] == "unknown":
+        return state
+    pid = state["pid"]
+    alive = _pid_alive(pid, snapshot)
+    if alive is None:
+        return unknown
+    if alive:
+        actual = _process_start_time(pid)
+        if os.name == "nt" and (actual is None or not state.get("created")):
+            return unknown
+        if actual is None or actual == state.get("created"):
+            return state
+    # Confirm ownership again under the same lock used by a launching helper.
+    # The old helper may have exited and already been replaced.
+    with _marker_guard(profiles_dir, identity_id):
+        current = read_marker(path)
+        if not same_instance(state, current):
+            return current or (unknown if profile_busy(path.parent) else None)
+        if profile_busy(path.parent):
+            return unknown
+        _release_proxy(profiles_dir, identity_id, current)
+        if current.get("stop_requested"):
+            event = "cancelled" if current["status"] == "starting" else "stop"
+        else:
+            event = "failed" if current["status"] == "starting" else "interrupted"
+        record_history(profiles_dir, identity_id, event)
+        path.unlink(missing_ok=True)
         return None
-    try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        path.unlink()
-        return None
-    if not _pid_alive(int(state.get("pid") or 0), snapshot):
-        # The browser helper died without reaping its proxy listener.
-        _release_proxy(profiles_dir, identity_id, state)
-        path.unlink()
-        return None
-    # PIDs get reused by the OS: a live pid alone cannot prove the helper is
-    # still ours. Compare the process creation time captured when it started.
-    created = state.get("created")
-    if created:
-        actual = _process_start_time(int(state.get("pid") or 0))
-        if actual is not None and actual != int(created):
-            _release_proxy(profiles_dir, identity_id, state)
-            path.unlink()
-            return None
-    return state
 
 
 def _write_runtime(profiles_dir: Path, identity_id: str, state: Dict[str, Any]) -> None:
     path = _runtime_path(profiles_dir, identity_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(path, json.dumps(state, indent=2))
+
+
+def _publish_stage(profiles_dir: Path, identity_id: str, request: str, changes: dict) -> None:
+    with _marker_guard(profiles_dir, identity_id):
+        marker = read_marker(_runtime_path(profiles_dir, identity_id))
+        if (not marker or marker.get("request_id") != request or marker.get("pid") != os.getpid()
+                or marker.get("stop_requested")):
+            raise RuntimeError("启动请求已取消或被替换")
+        marker.update(changes)
+        _write_runtime(profiles_dir, identity_id, marker)
+        if changes.get("status") == "running":
+            record_history(profiles_dir, identity_id, "ready")
+
+
+def _finish_instance(profiles_dir: Path, identity_id: str, request: str, event: str) -> None:
+    path = _runtime_path(profiles_dir, identity_id)
+    with _marker_guard(profiles_dir, identity_id):
+        current = read_marker(path)
+        if not current or current.get("request_id") != request or current.get("pid") != os.getpid():
+            return
+        # Keep proof of ownership until the browser has really let go.
+        if not current.get("stop_requested") and not profile_busy(path.parent):
+            record_history(profiles_dir, identity_id, event)
+            _release_proxy(profiles_dir, identity_id, current)
+            path.unlink(missing_ok=True)
 
 
 HISTORY_FILE = "history.jsonl"
@@ -291,23 +222,19 @@ def _history_path(root: Path) -> Path:
 def append_history(root: Path, record: Dict[str, Any]) -> None:
     """Append one launch/stop event. The file is capped so it stays cheap."""
     path = _history_path(root)
-    lines: List[str] = []
-    if path.is_file():
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            lines = []
-    lines.append(json.dumps(record, ensure_ascii=False))
     try:
-        write_text_atomic(path, "\n".join(lines[-_HISTORY_LIMIT:]) + "\n")
-    except OSError:
+        with file_lock(path.with_suffix(".lock"), timeout=5):
+            lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+            lines.append(json.dumps(record, ensure_ascii=False))
+            write_text_atomic(path, "\n".join(lines[-_HISTORY_LIMIT:]) + "\n")
+    except (OSError, UnicodeError):
         pass
 
 
 def _network_label(ident: Identity) -> str:
     if ident.network_mode != "proxy":
         return "直连"
-    return ident.proxy_node or ident.proxy_server or "代理"
+    return ident.proxy_node or "手动代理"
 
 
 def record_history(profiles_dir: Path, identity_id: str, event: str) -> None:
@@ -322,146 +249,6 @@ def record_history(profiles_dir: Path, identity_id: str, event: str) -> None:
         "name": ident.name,
         "network": _network_label(ident),
     })
-
-
-def _process_children() -> Dict[int, List[int]]:
-    """Parent -> children map from one Toolhelp snapshot (no child processes)."""
-    children: Dict[int, List[int]] = {}
-    if os.name != "nt":
-        return children
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class ProcessEntry32(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD),
-                ("cntUsage", wintypes.DWORD),
-                ("th32ProcessID", wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.c_size_t),
-                ("th32ModuleID", wintypes.DWORD),
-                ("cntThreads", wintypes.DWORD),
-                ("th32ParentProcessID", wintypes.DWORD),
-                ("pcPriClassBase", ctypes.c_long),
-                ("dwFlags", wintypes.DWORD),
-                ("szExeFile", ctypes.c_char * 260),
-            ]
-
-        TH32CS_SNAPPROCESS = 0x00000002
-        invalid = ctypes.c_void_p(-1).value
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        kernel32.Process32First.argtypes = [
-            wintypes.HANDLE, ctypes.POINTER(ProcessEntry32)]
-        kernel32.Process32Next.argtypes = [
-            wintypes.HANDLE, ctypes.POINTER(ProcessEntry32)]
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if not snapshot or snapshot == invalid:
-            return children
-        entry = ProcessEntry32()
-        entry.dwSize = ctypes.sizeof(ProcessEntry32)
-        try:
-            ok = kernel32.Process32First(snapshot, ctypes.byref(entry))
-            while ok:
-                children.setdefault(
-                    int(entry.th32ParentProcessID), []
-                ).append(int(entry.th32ProcessID))
-                ok = kernel32.Process32Next(snapshot, ctypes.byref(entry))
-        finally:
-            kernel32.CloseHandle(snapshot)
-    except Exception:
-        return {}
-    return children
-
-
-def _kill_tree(pid: int, exclude: Optional[Set[int]] = None) -> bool:
-    """Kill this process and its descendants, sparing `exclude`.
-
-    A plain `taskkill /T` is wrong now: the subscription proxy core is started
-    by whichever helper needed it first, so it sits in that helper's tree while
-    serving every identity. Killing the tree blindly would drop the proxy for
-    all other running environments.
-    """
-    if pid <= 0:
-        return False
-    if os.name != "nt":
-        try:
-            os.kill(pid, 15)
-            return True
-        except OSError:
-            return False
-    skip = {int(value) for value in (exclude or set()) if int(value) > 0}
-    children = _process_children()
-    if not children:
-        # Snapshot unavailable: only the plain tree kill is deterministic.
-        args = ["taskkill", "/F", "/T", "/PID", str(pid)]
-        return subprocess.run(args, capture_output=True, text=True).returncode == 0
-    targets: List[int] = []
-    queue = [pid]
-    while queue:
-        current = queue.pop()
-        if current in skip:
-            continue
-        targets.append(current)
-        queue.extend(children.get(current, []))
-    if not targets:
-        return False
-    args = ["taskkill", "/F"]
-    for target in targets:
-        args.extend(["/PID", str(target)])
-    return subprocess.run(args, capture_output=True, text=True).returncode == 0
-
-
-def _profile_browser_pids(profile_dir: Path) -> List[int]:
-    """PIDs of browser processes still attached to this profile (Windows)."""
-    if os.name != "nt" or not profile_dir.is_dir():
-        return []
-    # Pass the profile path through the environment: with `-Command`, anything
-    # after the script string is parsed as extra PowerShell commands, so
-    # `$args[0]` never receives it and the whole query fails.
-    script = (
-        "Get-CimInstance Win32_Process -Filter \"Name='camoufox.exe'\" | "
-        "Where-Object { $_.CommandLine -and "
-        "($_.CommandLine.IndexOf($env:CACER_PROFILE_MATCH, "
-        "[System.StringComparison]::OrdinalIgnoreCase) -ge 0) } | "
-        "ForEach-Object { $_.ProcessId }"
-    )
-    try:
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=20,
-            env={**os.environ, "CACER_PROFILE_MATCH": str(profile_dir)},
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    pids: List[int] = []
-    for line in result.stdout.splitlines():
-        value = line.strip()
-        if value.isdigit():
-            pids.append(int(value))
-    return pids
-
-
-def _reap_orphan_browsers(profiles_dir: Path, identity_id: str) -> None:
-    """Close windows left behind by a dead helper.
-
-    Such a window still points at the proxy port of the instance that owned
-    it. Once that helper is gone the listener is gone too, so every page hangs
-    forever. Reap those processes before a fresh helper takes over the profile.
-    """
-    for pid in _profile_browser_pids(Path(profiles_dir) / identity_id / "profile"):
-        _kill_tree(pid, set())
-
-
-def _tail_log(path: Path, lines: int = 12) -> str:
-    """Return a short, user-facing tail without flooding CLI JSON output."""
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        return "\\n".join(text.splitlines()[-lines:]).strip()
-    except OSError:
-        return ""
 
 
 # ---------------------------------------------------------------- commands
@@ -486,25 +273,30 @@ def _identity_summary(ident: Identity, running: Optional[Dict[str, Any]]) -> Dic
         "ui_locale": ident.launcher.ui_locale,
         "memory_cache": ident.launcher.memory_cache,
         "disabled_extensions": ident.disabled_extensions,
-        "running": bool(running),
+        "running": bool(running and running.get("status") in ("starting", "running")),
         "pid": running.get("pid") if running else None,
     }
 
 
-def _load_identities(profiles_dir: Path) -> List[Identity]:
+def _load_identities(profiles_dir: Path, damaged: Optional[List[str]] = None) -> List[Identity]:
     out = []
     if not profiles_dir.exists():
         return out
     for d in sorted(profiles_dir.iterdir()):
-        f = d / "identity.json"
-        if not f.is_file():
+        if not d.is_dir() or d.is_symlink() or (hasattr(d, "is_junction") and d.is_junction()):
             continue
         try:
-            out.append(Identity.load(f))
-        except (OSError, ValueError, KeyError, TypeError):
-            # A damaged/half-written identity must not take the whole list
-            # down (the GUI would show no environments at all).
+            recovery.check_id(d.name)
+        except ValueError:
             continue
+        try:
+            out.append(recovery.load_profile(d, d.name))
+        except FileNotFoundError:
+            # Legacy removals may have left just a profile. Recovery lists those.
+            continue
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            if damaged is not None:
+                damaged.append(d.name)
     # Drag-and-drop position first; identities created before sorting existed
     # all carry sort_order=0 and keep their historical (creation) order.
     out.sort(key=lambda i: (i.sort_order, i.created_at, i.id))
@@ -521,14 +313,77 @@ def _fail(message: str) -> int:
     return 1
 
 
+def _history_records(root: Path) -> List[Dict[str, str]]:
+    try:
+        lines = _history_path(root).read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    items = []
+    for line in reversed(lines[-_HISTORY_LIMIT:]):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or not all(
+                isinstance(entry.get(key), str) for key in ("id", "event", "at")):
+            continue
+        label = entry.get("network")
+        if not isinstance(label, str):
+            label = "—"
+        if "://" in label or "@" in label or label.count(":") >= 3:
+            label = "手动代理"
+        items.append({"id": entry["id"], "event": entry["event"], "at": entry["at"],
+                      "name": entry.get("name") if isinstance(entry.get("name"), str) else "",
+                      "network": label})
+    return items
+
+
 def cmd_list(args):
     profiles_dir = Path(args.profiles)
     snapshot = _process_snapshot()
     result = []
-    for ident in _load_identities(profiles_dir):
+    damaged = []
+    for ident in _load_identities(profiles_dir, damaged):
         result.append(_identity_summary(
             ident, runtime_state(profiles_dir, ident.id, snapshot)))
+    for key in damaged:
+        # Runtime ownership is independent of the unreadable configuration.
+        # Keep the real directory ID visible so the user can find their data.
+        state = runtime_state(profiles_dir, key, snapshot) or {}
+        status = state.get("status", "stopped")
+        result.append({
+            "id": key, "name": "配置异常", "damaged": True,
+            "note": "identity.json 无法读取或与目录不符，请检查原文件或从备份恢复",
+            "os": "", "country": "", "locale": "", "timezone": "", "languages": [],
+            "created_at": "", "network_mode": "", "proxy_server": None,
+            "proxy_source": None, "proxy_node": None, "ui_locale": None,
+            "memory_cache": False, "disabled_extensions": [], "status": status,
+            "running": status in ("starting", "running"), "pid": state.get("pid"),
+        })
+    # A detached startup can fail after the UI receives its acknowledgement.
+    # Read once, after stale helper cleanup has recorded any failures.
+    latest = {}
+    try:
+        for item in _history_records(proxy_data_root(profiles_dir)):
+            latest.setdefault(item["id"], item["event"])
+    except OSError:
+        pass  # A history error must not make a live instance disappear.
+    for item in result:
+        event = latest.get(item["id"])
+        if item["status"] == "stopped" and event in {"failed", "interrupted", "network_failed", "extension_failed"}:
+            item["last_failure"] = event
     return _emit(result)
+
+
+def _save_new_identity(profiles: Path, ident: Identity) -> None:
+    target = profiles / recovery.check_id(ident.id)
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        ident.sort_order = next_sort_order(profiles)
+        ident.save(profiles)
+        return
+    raise ValueError("该环境 ID 已有资料，未覆盖原目录。请重新生成")
 
 
 def cmd_create(args):
@@ -544,8 +399,7 @@ def cmd_create(args):
         persist=False,
     )
     with _mutation_lock(Path(args.profiles)):
-        ident.sort_order = next_sort_order(Path(args.profiles))
-        ident.save(Path(args.profiles))
+        _save_new_identity(Path(args.profiles), ident)
     return _emit(_identity_summary(ident, None))
 
 
@@ -556,7 +410,10 @@ def cmd_clone(args):
     source_file = profiles_dir / args.id / "identity.json"
     if not source_file.is_file():
         return _fail(f"找不到环境：{args.id}")
-    source = Identity.load(source_file)
+    original = source_file.read_bytes()
+    source = Identity.from_dict(json.loads(original))
+    if source.id != args.id:
+        return _fail("环境配置与目录不匹配，未复制")
     clone = create_identity(
         args.name,
         os=source.engine_os,
@@ -571,10 +428,31 @@ def cmd_clone(args):
         memory_cache=source.launcher.memory_cache,
         persist=False,
     )
+    clone.disabled_extensions = list(source.disabled_extensions)
     with _mutation_lock(profiles_dir):
-        clone.sort_order = next_sort_order(profiles_dir)
-        clone.save(profiles_dir)
+        if (runtime_state(profiles_dir, args.id) or not source_file.is_file()
+                or source_file.read_bytes() != original):
+            return _fail("原环境状态或配置已变更，请重新核对后再复制")
+        _save_new_identity(profiles_dir, clone)
     return _emit(_identity_summary(clone, None))
+
+
+@contextmanager
+def _atomic_zip(destination: Path):
+    """A failed write or failed validation must leave the old backup intact."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".cacer-export-",
+                                     suffix=".tmp", delete=False) as handle:
+        staged = Path(handle.name)
+    try:
+        with zipfile.ZipFile(staged, "w", zipfile.ZIP_DEFLATED) as archive:
+            yield archive
+        with zipfile.ZipFile(staged) as check:
+            if check.testzip() is not None:
+                raise OSError("导出文件校验失败，已保留原文件")
+        os.replace(staged, destination)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def cmd_export(args):
@@ -585,39 +463,10 @@ def cmd_export(args):
     identity_file = source / "identity.json"
     if not identity_file.is_file():
         return _fail(f"找不到环境：{args.id}")
-    destination = Path(args.archive).expanduser()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.write(identity_file, "identity.json")
-        profile = source / "profile"
-        if profile.is_dir():
-            for file in profile.rglob("*"):
-                if not file.is_file():
-                    continue
-                relative = file.relative_to(profile)
-                if relative.parts and relative.parts[0] == "extensions":
-                    # Add-on mirrors are re-synced from <data>/extensions on
-                    # the next launch; packing them per identity was a large
-                    # share of the archive for no benefit.
-                    continue
-                if any(part in _SKIP_DIRS for part in relative.parts):
-                    continue
-                if file.name in _SKIP_FILES:
-                    continue
-                archive.write(file, Path("profile") / relative)
+    destination = archives.backup_destination(Path(args.archive).expanduser(), profiles_dir.parent)
+    with _atomic_zip(destination) as archive:
+        archives.write_profile(archive, source, single=True)
     return _emit({"archive": str(destination), "id": args.id})
-
-
-# Volatile files never belong in a migration archive: runtime.json would make
-# the imported copy look "running", and engine caches / telemetry / session
-# backups are rebuilt on demand.
-_SKIP_DIRS = {
-    "cache", "cache2", "startupCache", "shader-cache", "crashes",
-    ".downloads-staging",
-    "sessionstore-backups", "datareporting", "minidumps",
-    "saved-telemetry-pings",
-}
-_SKIP_FILES = {"runtime.json", "helper.log", "parent.lock", "lock", ".parentlock"}
 
 
 def _running_ids(profiles_dir: Path) -> List[str]:
@@ -628,7 +477,7 @@ def _running_ids(profiles_dir: Path) -> List[str]:
         return []
     snapshot = _process_snapshot()
     return [child.name for child in root.iterdir()
-            if (child / "runtime.json").is_file()
+            if child.is_dir() and ((child / "runtime.json").is_file() or profile_busy(child))
             and runtime_state(root, child.name, snapshot)]
 
 
@@ -640,13 +489,6 @@ def _archive_path(raw: str) -> Path:
     return host_downloads_dir() / path
 
 
-# Only user-owned state is portable. Debug leftovers (browser dumps, arti
-# logs, screenshots), mihomo caches and rebuild backups used to ride along
-# with `export-all`, doubling archive size and leaking local debug data.
-_EXPORT_DIRS = ("profiles", "subscriptions", "extensions")
-_EXPORT_FILES = ("settings.json", "history.jsonl")
-
-
 def cmd_export_all(args):
     """Zip the portable part of the data root: environments, subscriptions,
     the extension repository, settings and launch history."""
@@ -655,43 +497,28 @@ def cmd_export_all(args):
         print(json.dumps({"error": "请先停止所有正在运行的浏览器，再导出全部数据"}, ensure_ascii=False))
         return 1
     root = proxy_data_root(profiles_dir)
-    destination = _archive_path(args.archive).resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    count = 0
-    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
-        for directory in _EXPORT_DIRS:
-            base = root / directory
-            if not base.is_dir():
-                continue
-            for path in base.rglob("*"):
-                if not path.is_file():
-                    continue
-                relative = path.relative_to(root)
-                if relative.name in _SKIP_FILES:
-                    continue
-                if any(part in _SKIP_DIRS for part in relative.parts):
-                    continue
-                parts = relative.parts
-                if (len(parts) > 4 and parts[0] == "profiles"
-                        and parts[2] == "profile" and parts[3] == "extensions"):
-                    # Per-identity add-on mirrors; re-synced at launch.
-                    continue
-                if path.resolve() == destination:
-                    continue
-                archive.write(path, relative)
-                count += 1
-        for name in _EXPORT_FILES:
-            path = root / name
-            if path.is_file():
-                archive.write(path, name)
-                count += 1
-    print(json.dumps({"archive": str(destination), "files": count}, ensure_ascii=False))
+    destination = archives.backup_destination(_archive_path(args.archive), root)
+    active = recovery.active_ids(profiles_dir)
+    with _atomic_zip(destination) as archive:
+        count = archives.write_shared(archive, root)
+        for key in sorted(active):
+            count += archives.write_profile(archive, profiles_dir / key)
+    print(json.dumps({"archive": str(destination), "files": count, "profiles": len(active)}, ensure_ascii=False))
     return 0
+
+
+def cmd_preview_restore(args):
+    profiles_dir = Path(args.profiles).resolve()
+    root = profiles_dir.parent
+    root.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(_archive_path(args.archive)) as archive:
+        _, preview = archives.plan(archive, root, profiles_dir=profiles_dir, verify=True)
+    return _emit(preview)
 
 
 def cmd_import_all(args):
     """Validate and stage a full archive, then restore with rollback on failure."""
-    profiles_dir = Path(args.profiles)
+    profiles_dir = Path(args.profiles).resolve()
     if _running_ids(profiles_dir):
         raise ValueError("请先停止所有正在运行的浏览器，再导入数据")
     source = _archive_path(args.archive)
@@ -707,30 +534,12 @@ def cmd_import_all(args):
     keep_backup = False
     try:
         with zipfile.ZipFile(source) as archive:
-            seen = set()
-            for member in archive.infolist():
-                name = member.filename.replace("\\", "/").rstrip("/")
-                parts = name.split("/")
-                if (not name or any(
-                        p in ("", ".", "..") or ":" in p or p != p.rstrip(" .")
-                        for p in parts)
-                        or (member.external_attr >> 16) & 0o170000 == 0o120000):
-                    raise ValueError(f"数据包包含非法路径：{member.filename}")
-                target = root.joinpath(*parts).resolve()
-                if root not in target.parents:
-                    raise ValueError(f"数据包包含非法路径：{member.filename}")
-                # Match export-all's data whitelist; never restore locks or
-                # proxy runtime/control files supplied by an archive.
-                if parts[0] not in ("profiles", "subscriptions", "extensions"):
-                    if len(parts) != 1 or name not in ("settings.json", "history.jsonl"):
-                        raise ValueError(f"数据包包含不支持的文件：{member.filename}")
-                if member.is_dir() or parts[-1] in _SKIP_FILES:
-                    continue
-                key = str(target).casefold()
-                if key in seen:
-                    raise ValueError(f"数据包包含重复路径：{member.filename}")
-                seen.add(key)
-                relative = target.relative_to(root)
+            plan, preview = archives.plan(archive, root, profiles_dir=profiles_dir,
+                                          confirmed=bool(getattr(args, "token", None)))
+            if getattr(args, "token", None) and args.token != preview["token"]:
+                raise ValueError("数据包或本机冲突范围已经变化，请重新预览")
+            for member, relative in plan:
+                target = archives.restore_target(root, relative, profiles_dir)
                 prepared = staged / relative
                 prepared.parent.mkdir(parents=True, exist_ok=True)
                 # Reading to EOF also verifies ZIP CRC before any live write.
@@ -963,36 +772,44 @@ def cmd_cookies_import(args):
     return _emit({"id": args.id, "imported": imported, "skipped": skipped, "file": str(source)})
 
 
+def cmd_preview_import(args):
+    with zipfile.ZipFile(Path(args.archive).expanduser()) as archive:
+        _, _, preview = archives.single_plan(archive, Path(args.profiles), verify=True)
+    return _emit(preview)
+
+
 def cmd_import(args):
     profiles_dir = Path(args.profiles)
     archive_path = Path(args.archive).expanduser()
     if not archive_path.is_file():
         return _fail(f"找不到身份包：{archive_path}")
     with zipfile.ZipFile(archive_path) as archive:
-        names = set(archive.namelist())
-        if "identity.json" not in names:
-            return _fail("无效的身份包：缺少 identity.json")
-        for name in names:
-            if name.startswith("/") or ".." in Path(name).parts:
-                return _fail("身份包包含非法路径")
-        imported = Identity.from_dict(json.loads(archive.read("identity.json")))
+        entries, imported, preview = archives.single_plan(archive, profiles_dir)
+        if getattr(args, "token", None) and args.token != preview["token"]:
+            raise ValueError("身份包或本地同 ID 资料已经改变，请重新预览")
         target_id = imported.id
-        if (profiles_dir / target_id / "identity.json").exists():
+        while os.path.lexists(profiles_dir / target_id):
             target_id = uuid.uuid4().hex[:12]
             imported.id = target_id
         # Append the imported environment to the end of the current ordering.
         imported.sort_order = next_sort_order(profiles_dir)
         target = profiles_dir / target_id
-        target.mkdir(parents=True, exist_ok=False)
-        write_text_atomic(
-            target / "identity.json",
-            json.dumps(imported.to_dict(), ensure_ascii=False, indent=2),
-        )
-        for name in names:
-            if name.startswith("profile/") and not name.endswith("/"):
-                out = target / name
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(archive.read(name))
+        profiles_dir.mkdir(parents=True, exist_ok=True)
+        # Keep unfinished imports outside the folder enumerated by the UI.
+        with tempfile.TemporaryDirectory(dir=profiles_dir.parent, prefix=".cacer-import-") as temp:
+            stage = Path(temp) / "pending"
+            stage.mkdir()
+            for member, relative in entries:
+                if relative.parts[0] == "profile" and len(relative.parts) > 1:
+                    out = stage / relative
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(member) as src, out.open("xb") as dst:
+                        shutil.copyfileobj(src, dst)
+            write_text_atomic(
+                stage / "identity.json",
+                json.dumps(imported.to_dict(), ensure_ascii=False, indent=2),
+            )
+            stage.rename(target)
     return _emit(_identity_summary(imported, None))
 
 
@@ -1004,6 +821,9 @@ def cmd_rebuild(args):
     source_file = target / "identity.json"
     original = source_file.read_bytes()
     source = Identity.from_dict(json.loads(original))
+    if source.id != recovery.check_id(args.id):
+        return _fail("原环境 ID 与目录不一致")
+    _apply_edit(source, args, profiles_dir, persist=False)
     # Generate without publishing a temporary environment or holding the lock.
     rebuilt = create_identity(
         source.name,
@@ -1026,38 +846,20 @@ def cmd_rebuild(args):
             raise ValueError("identity is running; stop it first")
         if not source_file.is_file() or source_file.read_bytes() != original:
             raise ValueError("环境在生成指纹期间已变更，请重新打开后重试")
-        backups = profiles_dir.parent / "backups"
-        backups.mkdir(parents=True, exist_ok=True)
-        backup = backups / f"{args.id}-{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
-        shutil.move(str(target), str(backup))
-        try:
-            rebuilt.id = source.id
-            rebuilt.save(profiles_dir)
-        except Exception:
-            shutil.rmtree(target, ignore_errors=True)
-            shutil.move(str(backup), str(target))
-            raise
-        _prune_backups(backups, args.id)
+        rebuilt.id = source.id
+        rebuilt.disabled_extensions = list(source.disabled_extensions)
+        with tempfile.TemporaryDirectory(dir=profiles_dir.parent, prefix=".cacer-rebuild-") as temp:
+            rebuilt.save(Path(temp))
+            backup = recovery.new_entry(profiles_dir, args.id, "snapshot")
+            target.rename(backup)
+            try:
+                (Path(temp) / source.id).rename(target)
+            except BaseException:
+                backup.rename(target)
+                raise
+        recovery.prune_snapshots(profiles_dir, backup)
     print(json.dumps(_identity_summary(rebuilt, None), ensure_ascii=False))
     return 0
-
-
-def _prune_backups(backups: Path, identity_id: str, keep: int = 3) -> None:
-    """Keep only the newest N rebuild snapshots of one identity.
-
-    Every rebuild wrote a full copy and nothing ever deleted them, so the
-    folder (and every subsequent whole-data export) grew without bound.
-    """
-    try:
-        items = [
-            path for path in backups.iterdir()
-            if path.is_dir() and path.name.startswith(f"{identity_id}-")
-        ]
-        items.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    except OSError:
-        return
-    for stale in items[keep:]:
-        shutil.rmtree(stale, ignore_errors=True)
 
 
 def cmd_delete(args):
@@ -1067,18 +869,21 @@ def cmd_delete(args):
     d = profiles_dir / args.id
     if not (d / "identity.json").is_file():
         return _fail(f"找不到环境：{args.id}")
-    if args.purge_profile:
-        shutil.rmtree(d)
-        # Rebuild snapshots are keyed by identity id; leaving them behind would
-        # silently keep a full profile copy of a deleted identity forever.
-        backups = proxy_data_root(profiles_dir) / "backups"
-        if backups.is_dir():
-            for stale in backups.glob(f"{args.id}-*"):
-                shutil.rmtree(stale, ignore_errors=True)
-        return _emit({"deleted": args.id, "purged": True})
-    else:
-        (d / "identity.json").unlink()
-        return _emit({"deleted": args.id, "purged": False})
+    return _emit(recovery.discard(profiles_dir, args.id, args.purge_profile))
+
+
+def cmd_recovery_list(args):
+    return _emit(recovery.inventory(Path(args.profiles)))
+
+
+def cmd_recovery_restore(args):
+    restored = recovery.restore(Path(args.profiles), args.kind, args.key,
+                                as_copy=args.as_copy, archive=args.archive)
+    return _emit(_identity_summary(restored, None))
+
+
+def cmd_recovery_purge(args):
+    return _emit(recovery.purge(Path(args.profiles), args.kind, args.key))
 
 
 def cmd_edit(args):
@@ -1095,6 +900,13 @@ def cmd_edit(args):
     )):
         return _fail("浏览器运行中只能修改名称、备注、界面语言、内存缓存和扩展开关；网络与代理设置请先停止浏览器")
     ident = Identity.load(ident_file)
+    if ident.id != args.id:
+        return _fail("环境 ID 与目录不一致")
+    _apply_edit(ident, args, profiles_dir)
+    return _emit(_identity_summary(ident, None))
+
+
+def _apply_edit(ident, args, profiles_dir, *, persist=True):
     ident.update_meta(
         name=args.name, note=args.note, network_mode=args.network,
         proxy_server=args.proxy_server,
@@ -1107,9 +919,8 @@ def cmd_edit(args):
             [slug.strip() for slug in (args.disabled_extensions or "").split(",") if slug.strip()]
             if args.disabled_extensions is not None else None
         ),
-        profiles_dir=profiles_dir,
+        profiles_dir=profiles_dir, persist=persist,
     )
-    return _emit(_identity_summary(ident, None))
 
 
 def cmd_reorder(args):
@@ -1126,12 +937,36 @@ def cmd_reorder(args):
         return _fail(f"找不到环境：{unknown[0]}")
     # Any identity the caller did not mention keeps its relative position after
     # the explicitly ordered ones.
-    ordered = requested + [ident.id for ident in existing if ident.id not in requested]
-    for index, ident_id in enumerate(ordered):
-        ident = by_id[ident_id]
-        if ident.sort_order != index:
-            ident.sort_order = index
-            ident.save(profiles_dir)
+    selected = set(requested)
+    ordered = requested + [ident.id for ident in existing if ident.id not in selected]
+    changed = []
+    try:
+        for index, ident_id in enumerate(ordered):
+            if by_id[ident_id].sort_order == index:
+                continue
+            path = profiles_dir / ident_id / "identity.json"
+            before = path.read_bytes()
+            data = json.loads(before)
+            if data.get("id") != ident_id:
+                raise ValueError("环境列表已变更，请刷新后重试")
+            # Preserve metadata introduced by other versions.
+            data["sort_order"] = index
+            after = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            write_bytes_atomic(path, after)
+            changed.append((path, before, after))
+    except Exception as exc:
+        failed = []
+        for path, before, after in reversed(changed):
+            try:
+                if path.read_bytes() != after:
+                    failed.append(path.parent.name)
+                else:
+                    write_bytes_atomic(path, before)
+            except OSError:
+                failed.append(path.parent.name)
+        if failed:
+            raise RuntimeError("部分环境的排序未能还原，请重新核对：" + "、".join(failed)) from exc
+        raise
     return _emit({"order": ordered})
 
 
@@ -1172,75 +1007,99 @@ def cmd_font_requirements(args):
                   "ui_locale": identity.launcher.ui_locale})
 
 
-def cmd_launch(args):
-    profiles_dir = Path(args.profiles).resolve()
-    if runtime_state(profiles_dir, args.id):
-        return _fail("该环境已在运行中")
-    ident_file = profiles_dir / args.id / "identity.json"
-    if not ident_file.is_file():
-        return _fail(f"找不到环境：{args.id}")
-
-    _reap_orphan_browsers(profiles_dir, args.id)
-
-    # Detached helper owns the browser; overwrite helper.log on each fresh
-    # launch so logs stay bounded and parent does not leak the handle.
-    log_path = profiles_dir / args.id / "helper.log"
-    creationflags = 0
-    if os.name == "nt":
-        creationflags = subprocess.CREATE_NO_WINDOW
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+def _request_launch(profiles_dir: Path, identity_id: str):
+    """Reserve the identity before the helper may start any browser work."""
+    state = runtime_state(profiles_dir, identity_id)
+    if state:
+        raise ValueError("无法核对运行状态，请检查本地窗口" if state["status"] == "unknown" else "该环境已在运行中")
+    folder = profiles_dir / identity_id
+    if not (folder / "identity.json").is_file():
+        raise ValueError(f"找不到环境：{identity_id}")
+    ident = Identity.load(folder / "identity.json")
+    if ident.id != identity_id:
+        raise ValueError("环境 ID 与目录不一致")
+    request = uuid.uuid4().hex
     helper_python = sys.executable
     if os.name == "nt":
         pythonw = Path(sys.executable).with_name("pythonw.exe")
         if pythonw.is_file():
             helper_python = str(pythonw)
-    with open(log_path, "wb") as log_file:
-        proc = subprocess.Popen(
-            [helper_python, str(Path(__file__).with_name("bootstrap.py")),
-             "--profiles", str(profiles_dir),
-             "_run", args.id],
-            creationflags=creationflags,
-            cwd=str(Path(__file__).resolve().parent.parent),
-            env=env,
-            stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        )
+    with _marker_guard(profiles_dir, identity_id), (folder / "helper.log").open("wb") as log_file:
+        record_history(profiles_dir, identity_id, "requested")
+        try:
+            proc = subprocess.Popen(
+                [helper_python, str(Path(__file__).with_name("bootstrap.py")),
+                 "--profiles", str(profiles_dir), "_run", identity_id, "--request-id", request],
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                cwd=str(Path(__file__).resolve().parent.parent),
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            state = {
+                "pid": proc.pid, "request_id": request, "name": ident.name, "status": "starting",
+                "network_mode": ident.network_mode, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+            created = _process_start_time(proc.pid)
+            if created is not None:
+                state["created"] = created
+            if proc.poll() is not None or (os.name == "nt" and not created):
+                raise RuntimeError("启动助手未能正常登记，请检查运行环境。")
+            # If this write fails the helper cannot pass _publish_stage and exits.
+            _write_runtime(profiles_dir, identity_id, state)
+        except BaseException:
+            record_history(profiles_dir, identity_id, "failed")
+            raise
+    return proc, state
 
-    # Wait for the helper to either publish runtime.json or die.
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        state = runtime_state(profiles_dir, args.id, _process_snapshot())
-        if proc.poll() is not None:
-            detail = _tail_log(log_path)
-            message = "浏览器启动失败"
-            if detail:
-                message += f"：{detail[-1200:]}"
-            return _fail(message)
-        if state and args.no_wait:
-            record_history(profiles_dir, args.id, "launch")
+
+def cmd_launch(args):
+    profiles_dir = Path(args.profiles).resolve()
+    with _mutation_lock(profiles_dir):
+        proc, initial = _request_launch(profiles_dir, args.id)
+    if args.no_wait:
+        return _emit(initial)
+
+    # Only the short reservation takes the mutation lock. Stop remains
+    # available while the browser is preparing, even for a synchronous caller.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        state = runtime_state(profiles_dir, args.id)
+        if not same_instance(state, initial) or proc.poll() is not None:
+            return _fail("启动未完成，窗口已关闭或状态无法核实，请检查启动记录。")
+        if state["status"] == "running":
             return _emit(state)
-        if state and state.get("status") == "running":
-            record_history(profiles_dir, args.id, "launch")
-            return _emit(state)
-        time.sleep(0.5)
-    detail = _tail_log(log_path)
-    message = "浏览器启动超时（60 秒）"
-    if detail:
-        message += f"：{detail[-1200:]}"
-    return _fail(message)
+        time.sleep(0.25)
+    record_history(profiles_dir, args.id, "timeout")
+    return _fail("等待窗口就绪超时（60 秒）。启动请求仍在列表中，请核对状态或取消启动。")
 
 
 def _stop_one(profiles_dir: Path, identity_id: str, state: Dict[str, Any]) -> Dict[str, Any]:
-    pid = int(state["pid"])
-    ok = _kill_tree(pid, {int(state.get("mihomo_pid") or 0)})
-    for _ in range(20):
-        if not _pid_alive(pid):
+    path = _runtime_path(profiles_dir, identity_id)
+    with _marker_guard(profiles_dir, identity_id):
+        current = read_marker(path)
+        if state.get("status") == "unknown" or not same_instance(state, current):
+            raise RuntimeError("无法确认窗口归属，请重新核对状态")
+        pid = current["pid"]
+        if os.name == "nt" and (not current.get("created") or _process_start_time(pid) != current["created"]):
+            raise RuntimeError("无法确认进程归属，已取消停止")
+        current["stop_requested"] = True
+        _write_runtime(profiles_dir, identity_id, current)
+        ok = _kill_tree(pid, {int(current.get("mihomo_pid") or 0)})
+    for _ in range(21):
+        if _pid_alive(pid) is False and not profile_busy(path.parent):
             break
         time.sleep(0.25)
-    _release_proxy(profiles_dir, identity_id, state)
-    path = _runtime_path(profiles_dir, identity_id)
-    if path.exists():
-        path.unlink()
-    record_history(profiles_dir, identity_id, "stop")
+    else:
+        raise RuntimeError(f"无法确认环境 {identity_id} 已退出，请检查浏览器窗口并重试")
+    with _marker_guard(profiles_dir, identity_id):
+        latest = read_marker(path)
+        if latest and not same_instance(latest, current):
+            raise RuntimeError("运行记录已改变，请重新核对状态")
+        if latest:
+            _release_proxy(profiles_dir, identity_id, latest)
+            path.unlink(missing_ok=True)
+            event = "cancelled" if current.get("status") == "starting" else "stop"
+            record_history(profiles_dir, identity_id, event)
     return {"stopped": identity_id, "pid": pid, "killed": ok}
 
 
@@ -1256,10 +1115,17 @@ def cmd_stop_all(args):
     profiles_dir = Path(args.profiles)
     snapshot = _process_snapshot()
     stopped = []
+    failed = []
     for identity_id in _running_ids(profiles_dir):
         state = runtime_state(profiles_dir, identity_id, snapshot)
         if state:
-            stopped.append(_stop_one(profiles_dir, identity_id, state))
+            try:
+                stopped.append(_stop_one(profiles_dir, identity_id, state))
+            except (OSError, RuntimeError) as exc:
+                failed.append(f"{identity_id}（{exc}）")
+    if failed:
+        return _fail(f"已确认停止 {len(stopped)} 个，未能确认 {len(failed)} 个。"
+                     + "、".join(failed))
     return _emit({"stopped": stopped, "count": len(stopped)})
 
 
@@ -1276,51 +1142,14 @@ def cmd_status(args):
 
 
 def cmd_history(args):
-    root = proxy_data_root(Path(args.profiles))
-    items: List[Dict[str, Any]] = []
-    path = _history_path(root)
-    if path.is_file():
-        try:
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    items.append(json.loads(line))
-                except ValueError:
-                    continue
-        except OSError:
-            items = []
-    items.reverse()
-    print(json.dumps({"items": items[: max(1, int(args.limit))]}, ensure_ascii=False))
-    return 0
+    try:
+        items = _history_records(proxy_data_root(Path(args.profiles)))
+    except OSError as exc:
+        raise ValueError("启动记录暂时无法读取，请重试") from exc
+    return _emit({"items": items[: max(1, int(args.limit))]})
 
 
 # ------------------------------------------------------------ _run helper
-
-
-def _run_state(ident, status, mihomo=None, proxy_server=None):
-    state = {
-        "pid": os.getpid(),
-        "network_mode": ident.network_mode,
-        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "name": ident.name,
-        "status": status,
-    }
-    created = _process_start_time(os.getpid())
-    if created is not None:
-        state["created"] = created
-    if ident.proxy_source:
-        state["proxy_source"] = ident.proxy_source
-    if ident.proxy_node:
-        state["proxy_node"] = ident.proxy_node
-    if mihomo is not None:
-        state["mihomo_pid"] = mihomo.pid
-        state["mihomo_port"] = mihomo.port
-        if mihomo.source:
-            state["mihomo_source"] = mihomo.source
-    if proxy_server:
-        state["proxy_server"] = proxy_server
-    return state
 
 
 def _unique_download_path(directory: Path, suggested_name: str) -> Path:
@@ -1460,13 +1289,22 @@ def _downloads_log_path(profiles_dir: Path) -> Path:
 
 def _load_download_records(profiles_dir: Path) -> List[Dict[str, Any]]:
     path = _downloads_log_path(profiles_dir)
-    if not path.is_file():
-        return []
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, list) else []
-    except Exception:
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return []
+    raw = json.loads(content)
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise ValueError("下载记录格式异常，已保留原文件")
+    ids = set()
+    for item in raw:
+        key = item.get("id")
+        if not isinstance(key, str) or not key:
+            raise ValueError("下载记录缺少标识，已保留原文件")
+        if key in ids:
+            raise ValueError("下载记录标识重复，已保留原文件")
+        ids.add(key)
+    return raw
 
 
 def _record_download(
@@ -1475,7 +1313,7 @@ def _record_download(
     filename: str,
     path: str,
     directory: str,
-    size: int,
+    size: Optional[int],
     identity_id: str,
     identity_name: str,
     status: str,
@@ -1483,24 +1321,25 @@ def _record_download(
     if profiles_dir is None:
         return
     try:
-        records = _load_download_records(profiles_dir)
-        records.insert(0, {
+        item = {
             "id": uuid.uuid4().hex[:12],
             "filename": filename,
             "path": path,
             "directory": directory,
-            "size": max(0, int(size)),
+            "size": max(0, int(size)) if size is not None else None,
             "identity_id": identity_id,
             "identity_name": identity_name,
             "status": status,
             "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        })
-        write_text_atomic(
-            _downloads_log_path(profiles_dir),
-            json.dumps(records[:200], ensure_ascii=False, indent=2),
-        )
-    except Exception:
-        pass
+        }
+        log = _downloads_log_path(profiles_dir)
+        with file_lock(log.with_suffix(".lock"), timeout=5):
+            records = _load_download_records(profiles_dir)
+            records.insert(0, item)
+            write_text_atomic(log, json.dumps(records[:200], ensure_ascii=False, indent=2))
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+        # A history error must never turn a completed file into a failed download.
+        print(f"无法保存下载记录：{type(exc).__name__}", file=sys.stderr)
 
 
 def cmd_downloads_list(args):
@@ -1509,7 +1348,7 @@ def cmd_downloads_list(args):
     for item in records:
         entry = dict(item)
         p = entry.get("path") or ""
-        entry["exists"] = bool(p and Path(p).is_file())
+        entry["exists"] = bool(isinstance(p, str) and p and Path(p).is_file())
         enriched.append(entry)
     _emit(enriched)
     return 0
@@ -1517,9 +1356,30 @@ def cmd_downloads_list(args):
 
 def cmd_downloads_clear(args):
     path = _downloads_log_path(Path(args.profiles))
-    write_text_atomic(path, "[]")
+    with file_lock(path.with_suffix(".lock"), timeout=5):
+        _load_download_records(Path(args.profiles))
+        write_text_atomic(path, "[]")
     _emit({"ok": True})
     return 0
+
+
+def _save_download(download, directory: Path, suggested: str) -> Path:
+    """Finish in staging and publish without overwriting a concurrent download."""
+    with tempfile.TemporaryDirectory(prefix=".cacer-download-", dir=directory, ignore_cleanup_errors=True) as staging:
+        staged = Path(staging) / "partial"
+        download.save_as(str(staged))
+        for _ in range(1000):
+            target = _unique_download_path(directory, suggested)
+            try:
+                if os.name == "nt":
+                    # Windows rename fails when the destination already exists.
+                    staged.rename(target)
+                else:
+                    os.link(staged, target)
+                return target
+            except FileExistsError:
+                continue
+        raise FileExistsError("无法分配新的下载文件名")
 
 
 def _attach_download_persistence(
@@ -1551,24 +1411,7 @@ def _attach_download_persistence(
             suggested = getattr(download, "suggested_filename", "") or "download"
             _notify_download_toast(context, page, suggested, str(downloads_dir), state="started")
             try:
-                target = _unique_download_path(downloads_dir, suggested)
-                download.save_as(str(target))
-                try:
-                    download.delete()
-                except Exception:
-                    pass
-                size = target.stat().st_size if target.is_file() else 0
-                _record_download(
-                    profiles_dir,
-                    filename=target.name,
-                    path=str(target),
-                    directory=str(target.parent),
-                    size=size,
-                    identity_id=identity_id,
-                    identity_name=identity_name,
-                    status="completed",
-                )
-                _notify_download_toast(context, page, target.name, str(target.parent), state="completed")
+                target = _save_download(download, downloads_dir, suggested)
             except Exception:
                 _record_download(
                     profiles_dir,
@@ -1581,11 +1424,34 @@ def _attach_download_persistence(
                     status="failed",
                 )
                 _notify_download_toast(context, page, suggested, str(downloads_dir), state="failed")
+                return
+            # Publication succeeded. Cleanup, metadata or history failures
+            # must never trigger a second, contradictory failure entry.
+            try:
+                download.delete()
+            except Exception:
+                pass
+            try:
+                size = target.stat().st_size
+            except OSError:
+                size = None
+            _record_download(
+                profiles_dir,
+                filename=target.name,
+                path=str(target),
+                directory=str(target.parent),
+                size=size,
+                identity_id=identity_id,
+                identity_name=identity_name,
+                status="completed",
+            )
+            _notify_download_toast(context, page, target.name, str(target.parent), state="completed")
 
         try:
             page.on("download", _on_download)
+            page.on("close", lambda *_: attached.discard(key))
         except Exception:
-            pass
+            attached.discard(key)
 
     for existing in list(getattr(context, "pages", []) or []):
         _bind(existing)
@@ -1598,42 +1464,39 @@ def _attach_download_persistence(
 def cmd_run(args):
     """Internal: detached process that owns the browser until the window closes."""
     profiles_dir = Path(args.profiles)
-    ident = Identity.load(profiles_dir / args.id / "identity.json")
-
-    # Subscription routing: attach to the subscription's shared mihomo core,
-    # which gives this identity its own listener port. Manual proxy_server
-    # keeps its existing behaviour.
-    mihomo = None
-    proxy_override = None
-    if ident.network_mode == "proxy" and ident.proxy_source and ident.proxy_node:
-        mihomo = acquire_mihomo(
-            profiles_dir, args.id, ident.proxy_source, ident.proxy_node
-        )
-        proxy_override = f"socks5://127.0.0.1:{mihomo.port}"
-
-    published = False
+    request = args.request_id
+    event = "failed"
     try:
+        _publish_stage(profiles_dir, args.id, request, {})
+        ident = Identity.load(profiles_dir / args.id / "identity.json")
+
+        # Subscription routing: attach to the subscription's shared mihomo core,
+        # which gives this identity its own listener port. Manual proxy_server
+        # keeps its existing behaviour.
+        mihomo = None
+        proxy_override = None
+        if ident.network_mode == "proxy" and ident.proxy_source and ident.proxy_node:
+            event = "network_failed"
+            _publish_stage(profiles_dir, args.id, request, {"mihomo_source": ident.proxy_source})
+            mihomo = acquire_mihomo(
+                profiles_dir, args.id, ident.proxy_source, ident.proxy_node
+            )
+            event = "failed"
+            proxy_override = f"socks5://127.0.0.1:{mihomo.port}"
+        details = {}
+        if mihomo is not None:
+            details.update(mihomo_pid=mihomo.pid, mihomo_source=mihomo.source, mihomo_port=mihomo.port)
+        _publish_stage(profiles_dir, args.id, request, details)
+        label = f"{ident.name} · {ident.id[-6:]}"
         opts = build_launch_options(
             ident, profiles_dir=profiles_dir,
             proxy_override=proxy_override,
-            marker_label=ident.proxy_node if mihomo else None,
+            marker_label=label,
         )
 
         from camoufox.sync_api import Camoufox
 
-        _write_runtime(
-            profiles_dir, args.id,
-            _run_state(ident, "starting", mihomo, proxy_override),
-        )
         with Camoufox(**opts) as browser:
-            # Only publish running after the browser context exists. This
-            # prevents the GUI from claiming success during a slow/crashed
-            # engine initialization.
-            published = True
-            _write_runtime(
-                profiles_dir, args.id,
-                _run_state(ident, "running", mihomo, proxy_override),
-            )
             _attach_download_persistence(
                 browser,
                 host_downloads_dir(),
@@ -1644,19 +1507,13 @@ def cmd_run(args):
             # The persistent context already opens one page of its own;
             # reusing it instead of new_page() avoids double windows.
             page = browser.pages[0] if browser.pages else browser.new_page()
-            # Give the native window/tab a clear operator-facing identity.
-            # Websites may replace the document title after navigation, so the
-            # toolbar marker in launcher.USERCHROME_CSS remains the persistent
-            # visual indicator.
-            title = f"Cacer · {ident.name}"
-            if mihomo and ident.proxy_node:
-                title += f" · {ident.proxy_node}"
-            else:
-                title += " · 指纹环境隔离中"
+            # Keep instance-specific text out of the engine-wide style sheet.
             try:
-                page.evaluate("document.title = " + json.dumps(title))
+                page.evaluate("document.title = " + json.dumps("Cacer · " + label))
             except Exception:
                 pass
+            _publish_stage(profiles_dir, args.id, request, {"status": "running"})
+            event = "closed"
             try:
                 # Camoufox returns a BrowserContext here, not Browser. Watch
                 # the underlying browser connection; calling is_connected()
@@ -1697,17 +1554,12 @@ def cmd_run(args):
                         time.sleep(0.5)
             except Exception:
                 # Browser process died under us; the context manager reaps.
-                pass
+                event = "interrupted"
+    except ExtensionSyncError:
+        event = "extension_failed"
+        raise
     finally:
-        # Window closed (or crash): ensure the whole tree goes down even if
-        # the sync wrapper failed to reap children.
-        if mihomo is not None:
-            _release_proxy(profiles_dir, args.id, {"mihomo_source": mihomo.source})
-        path = _runtime_path(profiles_dir, args.id)
-        if path.exists():
-            path.unlink()
-        if published:
-            record_history(profiles_dir, args.id, "closed")
+        _finish_instance(profiles_dir, args.id, request, event)
     return 0
 
 
@@ -1737,6 +1589,7 @@ def cmd_proxy_import(args):
     root = proxy_data_root(Path(args.profiles))
     result = import_subscription(
         root, kind=args.kind, value=args.value, name=args.name, label=args.label,
+        conflict=args.conflict, expected=args.expected,
         commit_lock=_mutation_lock(Path(args.profiles)),
     )
     print(json.dumps(result, ensure_ascii=False))
@@ -1833,6 +1686,29 @@ def cmd_ext_remove(args):
 # ------------------------------------------------------------------- main
 
 
+def _edit_arguments(p):
+    p.add_argument("--name", default=None)
+    p.add_argument("--note", default=None)
+    p.add_argument("--network", default=None, choices=["proxy", "direct"])
+    p.add_argument("--proxy-server", default=None)
+    p.add_argument("--proxy-source", default=None,
+                   help="subscription file name; empty string clears it")
+    p.add_argument("--proxy-node", default=None,
+                   help="node name; empty string clears it")
+    p.add_argument("--clear-proxy", action="store_true",
+                   help="clear the stored proxy_server")
+    p.add_argument("--ui-locale", default=None,
+                   help="browser UI language, e.g. zh-CN / en-US; empty string = follow identity")
+    p.add_argument("--memory-cache", dest="memory_cache", action="store_const",
+                   const=True, default=None,
+                   help="enable the browser memory cache")
+    p.add_argument("--no-memory-cache", dest="memory_cache", action="store_const",
+                   const=False, help="disable the browser memory cache")
+    p.add_argument("--disabled-extensions", default=None,
+                   help="comma-separated extension slugs this environment skips; "
+                        "empty string enables every installed extension")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="core.cli")
     ap.add_argument("--profiles", default=str(DEFAULT_PROFILES_DIR))
@@ -1873,14 +1749,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p = sub.add_parser("import")
     p.add_argument("archive")
+    p.add_argument("--token")
+    p = sub.add_parser("preview-import")
+    p.add_argument("archive")
 
     p = sub.add_parser("export-all")
     p.add_argument("--archive", required=True,
                    help="zip path; a bare file name is written to Downloads")
+    p = sub.add_parser("preview-restore")
+    p.add_argument("--archive", required=True)
     p = sub.add_parser("import-all")
     p.add_argument("--archive", required=True)
+    p.add_argument("--token")
 
-    p = sub.add_parser("rebuild")
+    edits = argparse.ArgumentParser(add_help=False)
+    _edit_arguments(edits)
+    p = sub.add_parser("rebuild", parents=[edits])
     p.add_argument("id")
     p.add_argument("--os", default=None, choices=["windows", "macos", "linux"])
     p.add_argument("--country", default=None)
@@ -1890,28 +1774,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("id")
     p.add_argument("--purge-profile", action="store_true")
 
-    p = sub.add_parser("edit")
+    sub.add_parser("recovery-list")
+    p = sub.add_parser("recovery-restore")
+    p.add_argument("kind", choices=["trash", "snapshot", "legacy"])
+    p.add_argument("key")
+    p.add_argument("--as-copy", action="store_true")
+    p.add_argument("--archive")
+    p = sub.add_parser("recovery-purge")
+    p.add_argument("kind", choices=["trash", "snapshot"])
+    p.add_argument("key")
+
+    p = sub.add_parser("edit", parents=[edits])
     p.add_argument("id")
-    p.add_argument("--name", default=None)
-    p.add_argument("--note", default=None)
-    p.add_argument("--network", default=None, choices=["proxy", "direct"])
-    p.add_argument("--proxy-server", default=None)
-    p.add_argument("--proxy-source", default=None,
-                   help="subscription file name; empty string clears it")
-    p.add_argument("--proxy-node", default=None,
-                   help="node name; empty string clears it")
-    p.add_argument("--clear-proxy", action="store_true",
-                   help="clear the stored proxy_server")
-    p.add_argument("--ui-locale", default=None,
-                   help="browser UI language, e.g. zh-CN / en-US; empty string = follow identity")
-    p.add_argument("--memory-cache", dest="memory_cache", action="store_const",
-                   const=True, default=None,
-                   help="enable the browser memory cache")
-    p.add_argument("--no-memory-cache", dest="memory_cache", action="store_const",
-                   const=False, help="disable the browser memory cache")
-    p.add_argument("--disabled-extensions", default=None,
-                   help="comma-separated extension slugs this environment skips; "
-                        "empty string enables every installed extension")
 
     p = sub.add_parser("reorder")
     p.add_argument("--ids", required=True,
@@ -1940,6 +1814,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("proxy-import")
     p.add_argument("--kind", required=True, choices=["file", "url", "text"])
     p.add_argument("--value", required=True)
+    p.add_argument("--conflict", choices=["copy", "ask", "replace", "skip"], default="copy")
+    p.add_argument("--expected", default="")
     p.add_argument("--name", default=None)
     p.add_argument("--label", default=None)
     p = sub.add_parser("proxy-rename")
@@ -1973,12 +1849,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p = sub.add_parser("_run")
     p.add_argument("id")
+    p.add_argument("--request-id", required=True)
 
     args = ap.parse_args(argv)
-    migrate_legacy_profiles(Path(args.profiles))
+    args.profiles = str(Path(args.profiles).expanduser())
+    if args.cmd not in {"preview-import", "preview-restore"}:
+        migrate_legacy_profiles(Path(args.profiles))
     handlers = {
         "list": cmd_list, "create": cmd_create, "clone": cmd_clone, "export": cmd_export, "cookies": cmd_cookies, "cookies-import": cmd_cookies_import, "import": cmd_import, "rebuild": cmd_rebuild, "delete": cmd_delete,
-        "export-all": cmd_export_all, "import-all": cmd_import_all,
+        "preview-import": cmd_preview_import,
+        "export-all": cmd_export_all, "import-all": cmd_import_all, "preview-restore": cmd_preview_restore,
+        "recovery-list": cmd_recovery_list, "recovery-restore": cmd_recovery_restore,
+        "recovery-purge": cmd_recovery_purge,
         "edit": cmd_edit, "launch": cmd_launch, "stop": cmd_stop, "stop-all": cmd_stop_all,
         "font-requirements": cmd_font_requirements,
         "reorder": cmd_reorder,
@@ -2001,12 +1883,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Slow preparation runs outside the lock; those handlers acquire it only
     # when committing. Other mutations retain the full-command lock.
     mutating = {
-        "delete", "edit", "reorder",
-        "launch", "stop", "stop-all", "import", "import-all", "cookies-import",
+        "delete", "edit", "reorder", "recovery-restore", "recovery-purge",
+        "export", "export-all",
+        "stop", "stop-all", "import", "import-all", "cookies-import",
         "proxy-rename", "proxy-delete", "proxy-set-core",
         "ext-remove",
     }
     try:
+        if getattr(args, "id", None) is not None:
+            recovery.check_id(args.id)
         if args.cmd in mutating:
             with _mutation_lock(Path(args.profiles)):
                 return handlers[args.cmd](args)

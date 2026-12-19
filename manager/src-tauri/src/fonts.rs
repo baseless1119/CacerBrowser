@@ -148,7 +148,7 @@ pub fn install(root: &Path, ids: &[String], proxy: &str) -> Result<PathBuf, Stri
     for (position, pack) in manifest.font_packs.iter().filter(|p| ids.contains(&p.id)).enumerate() {
         runtime::cancelled()?;
         if pack_ready(root, &manifest, &pack.id, &pack.asset.sha256) { continue; }
-        let cache = runtime::cache(root).join(format!("font-{}", &pack.asset.sha256));
+        let cache = runtime::cache(root).join(format!("font-{}", pack.asset.sha256));
         if !runtime::complete(&cache, &pack.asset.sha256) {
             let label = format!("字体包 {}/{}：{}", position + 1, ids.len(), pack.name);
             let archive = runtime::download(root, &pack.asset, proxy, &label)?;
@@ -185,10 +185,9 @@ mod tests {
     fn packs_install_independently_reuse_cache_and_detect_missing_files() {
         use std::io::Write;
         use sha2::{Digest, Sha256};
-        let dir = std::env::temp_dir().join(format!("cacer-font-test-{}", std::process::id()));
-        if dir.exists() { fs::remove_dir_all(&dir).unwrap(); }
-        fs::create_dir_all(dir.join("core")).unwrap();
-        fs::write(dir.join("core/cli.py"), "").unwrap();
+        let _task = runtime::test_support::task_guard();
+        let project = runtime::test_support::TestDir::new();
+        let dir = project.0.clone();
         fs::create_dir_all(dir.join("runtime/camoufox")).unwrap();
         fs::write(dir.join("runtime/camoufox/camoufox.exe"), "engine").unwrap();
         let downloads = runtime::cache(&dir).join("downloads");
@@ -227,7 +226,6 @@ mod tests {
         runtime::operation(|| install(&dir, &["hans".into()], "")).unwrap();
         assert!(overview(&dir, &json!({"locale": "zh-CN"})).unwrap()["ready"] == true);
         assert!(runtime::operation(|| install(&dir, &["../outside".into()], "")).is_err());
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn locale_and_actual_families_are_unioned() {
