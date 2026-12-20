@@ -60,12 +60,20 @@ from .proxy import (
     discover_clash_configs,
     import_subscription,
     list_sources,
+    load_settings,
     load_source,
     node_list,
     refresh_source,
     release_mihomo,
     rename_source,
     save_settings,
+)
+from .daemon import (
+    clear_hibernated_tabs,
+    daemon_rpc,
+    ensure_daemon,
+    read_hibernated_tabs,
+    run_daemon,
 )
 
 DEFAULT_PROFILES_DIR = Path("data") / "profiles"
@@ -255,7 +263,20 @@ def record_history(profiles_dir: Path, identity_id: str, event: str) -> None:
 # ---------------------------------------------------------------- commands
 
 
-def _identity_summary(ident: Identity, running: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _identity_summary(
+    ident: Identity,
+    running: Optional[Dict[str, Any]],
+    profiles_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    is_running = bool(running and running.get("status") in ("starting", "running"))
+    hibernated_tabs = (
+        len(read_hibernated_tabs(profiles_dir, ident.id))
+        if profiles_dir is not None and not is_running
+        else 0
+    )
+    hibernated = (
+        (profiles_dir is not None and not is_running and (Path(profiles_dir) / ident.id / "hibernated-tabs.json").is_file())
+    )
     return {
         "id": ident.id,
         "status": (running or {}).get("status", "stopped"),
@@ -274,8 +295,10 @@ def _identity_summary(ident: Identity, running: Optional[Dict[str, Any]]) -> Dic
         "ui_locale": ident.launcher.ui_locale,
         "memory_cache": ident.launcher.memory_cache,
         "disabled_extensions": ident.disabled_extensions,
-        "running": bool(running and running.get("status") in ("starting", "running")),
+        "running": is_running,
         "pid": running.get("pid") if running else None,
+        "hibernated": hibernated,
+        "hibernated_tabs": hibernated_tabs,
     }
 
 
@@ -346,7 +369,7 @@ def cmd_list(args):
     damaged = []
     for ident in _load_identities(profiles_dir, damaged):
         result.append(_identity_summary(
-            ident, runtime_state(profiles_dir, ident.id, snapshot)))
+            ident, runtime_state(profiles_dir, ident.id, snapshot), profiles_dir=profiles_dir))
     for key in damaged:
         # Runtime ownership is independent of the unreadable configuration.
         # Keep the real directory ID visible so the user can find their data.
@@ -1029,6 +1052,40 @@ def _request_launch(profiles_dir: Path, identity_id: str):
     if ident.id != identity_id:
         raise ValueError("环境 ID 与目录不一致")
     request = uuid.uuid4().hex
+    use_daemon = os.environ.get("CACER_DISABLE_DAEMON", "") != "1"
+    if use_daemon:
+        try:
+            dstate = ensure_daemon(profiles_dir, timeout=10.0)
+            with _marker_guard(profiles_dir, identity_id):
+                record_history(profiles_dir, identity_id, "requested")
+                state = {
+                    "pid": int(dstate["pid"]),
+                    "mode": "daemon",
+                    "request_id": request,
+                    "name": ident.name,
+                    "status": "starting",
+                    "network_mode": ident.network_mode,
+                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                }
+                if dstate.get("created") is not None:
+                    state["created"] = dstate["created"]
+                _write_runtime(profiles_dir, identity_id, state)
+                resp = daemon_rpc(
+                    profiles_dir,
+                    {"action": "launch", "id": identity_id, "request_id": request},
+                    timeout=10.0,
+                )
+                if not resp.get("ok"):
+                    _runtime_path(profiles_dir, identity_id).unlink(missing_ok=True)
+                    raise RuntimeError(str(resp.get("error") or "守护进程拒绝启动"))
+            return None, state
+        except Exception:
+            # Fall back transparently to the proven single-process _run helper
+            # (e.g. when a test mocks Popen or the daemon cannot bind loopback).
+            path = _runtime_path(profiles_dir, identity_id)
+            cur = read_marker(path)
+            if cur and cur.get("request_id") == request:
+                path.unlink(missing_ok=True)
     helper_python = sys.executable
     if os.name == "nt":
         pythonw = Path(sys.executable).with_name("pythonw.exe")
@@ -1074,7 +1131,7 @@ def cmd_launch(args):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         state = runtime_state(profiles_dir, args.id)
-        if not same_instance(state, initial) or proc.poll() is not None:
+        if not same_instance(state, initial) or (proc is not None and proc.poll() is not None):
             return _fail("启动未完成，窗口已关闭或状态无法核实，请检查启动记录。")
         if state["status"] == "running":
             return _emit(state)
@@ -1083,20 +1140,59 @@ def cmd_launch(args):
     return _fail("等待窗口就绪超时（60 秒）。启动请求仍在列表中，请核对状态或取消启动。")
 
 
-def _stop_one(profiles_dir: Path, identity_id: str, state: Dict[str, Any]) -> Dict[str, Any]:
+def _stop_one(
+    profiles_dir: Path,
+    identity_id: str,
+    state: Dict[str, Any],
+    *,
+    hibernate: bool = False,
+) -> Dict[str, Any]:
     path = _runtime_path(profiles_dir, identity_id)
     with _marker_guard(profiles_dir, identity_id):
         current = read_marker(path)
         if state.get("status") == "unknown" or not same_instance(state, current):
             raise RuntimeError("无法确认窗口归属，请重新核对状态")
         pid = current["pid"]
+        is_daemon = current.get("mode") == "daemon"
         if os.name == "nt" and (not current.get("created") or _process_start_time(pid) != current["created"]):
             raise RuntimeError("无法确认进程归属，已取消停止")
         current["stop_requested"] = True
         _write_runtime(profiles_dir, identity_id, current)
-        ok = _kill_tree(pid, {int(current.get("mihomo_pid") or 0)})
+        ok = False
+        used_daemon_rpc = False
+        if is_daemon:
+            try:
+                resp = daemon_rpc(
+                    profiles_dir,
+                    {
+                        "action": "stop",
+                        "id": identity_id,
+                        "request_id": current["request_id"],
+                        "hibernate": hibernate,
+                    },
+                    timeout=12.0,
+                )
+                if resp.get("ok"):
+                    ok = True
+                    used_daemon_rpc = True
+            except Exception:
+                pass
+            if not used_daemon_rpc:
+                bpid = int(current.get("browser_pid") or 0)
+                bcreated = current.get("browser_created")
+                if bpid > 0 and (os.name != "nt" or not bcreated or _process_start_time(bpid) == bcreated):
+                    ok = _kill_tree(bpid, {int(current.get("mihomo_pid") or 0)})
+        else:
+            ok = _kill_tree(pid, {int(current.get("mihomo_pid") or 0)})
+    if used_daemon_rpc:
+        for _ in range(25):
+            if not read_marker(path) and not profile_busy(path.parent):
+                return {"stopped": identity_id, "pid": pid, "killed": ok, "hibernated": hibernate}
+            time.sleep(0.2)
+    check_pid = int(current.get("browser_pid") or 0) if is_daemon else pid
     for _ in range(21):
-        if _pid_alive(pid) is False and not profile_busy(path.parent):
+        pid_dead = True if (is_daemon and check_pid <= 0) else (_pid_alive(check_pid) is False)
+        if pid_dead and not profile_busy(path.parent):
             break
         time.sleep(0.25)
     else:
@@ -1108,9 +1204,52 @@ def _stop_one(profiles_dir: Path, identity_id: str, state: Dict[str, Any]) -> Di
         if latest:
             _release_proxy(profiles_dir, identity_id, latest)
             path.unlink(missing_ok=True)
-            event = "cancelled" if current.get("status") == "starting" else "stop"
+            event = "hibernate" if hibernate else ("cancelled" if current.get("status") == "starting" else "stop")
             record_history(profiles_dir, identity_id, event)
-    return {"stopped": identity_id, "pid": pid, "killed": ok}
+    return {"stopped": identity_id, "pid": pid, "killed": ok, "hibernated": hibernate}
+
+
+def cmd_hibernate(args):
+    profiles_dir = Path(args.profiles)
+    state = runtime_state(profiles_dir, args.id)
+    if not state:
+        return _fail("该环境当前未在运行")
+    return _emit(_stop_one(profiles_dir, args.id, state, hibernate=True))
+
+
+def cmd_hibernate_all(args):
+    profiles_dir = Path(args.profiles)
+    snapshot = _process_snapshot()
+    stopped = []
+    failed = []
+    for identity_id in _running_ids(profiles_dir):
+        state = runtime_state(profiles_dir, identity_id, snapshot)
+        if state:
+            try:
+                stopped.append(_stop_one(profiles_dir, identity_id, state, hibernate=True))
+            except (OSError, RuntimeError) as exc:
+                failed.append(f"{identity_id}（{exc}）")
+    if failed:
+        return _fail(f"已休眠 {len(stopped)} 个，未能休眠 {len(failed)} 个。" + "、".join(failed))
+    return _emit({"hibernated": stopped, "count": len(stopped)})
+
+
+def cmd_runtime_prefs(args):
+    from .launcher import PERFORMANCE_MODES
+    root = proxy_data_root(Path(args.profiles))
+    if args.performance_mode:
+        mode = args.performance_mode.strip().lower()
+        if mode not in PERFORMANCE_MODES:
+            raise ValueError("不支持的性能模式")
+        save_settings(root, {"performance_mode": mode})
+    mode = str(load_settings(root).get("performance_mode") or "balanced")
+    if mode not in PERFORMANCE_MODES:
+        mode = "balanced"
+    return _emit({"performance_mode": mode})
+
+
+def cmd_daemon(args):
+    return run_daemon(Path(args.profiles))
 
 
 def cmd_stop(args):
@@ -1517,6 +1656,15 @@ def cmd_run(args):
             # The persistent context already opens one page of its own;
             # reusing it instead of new_page() avoids double windows.
             page = browser.pages[0] if browser.pages else browser.new_page()
+            saved_tabs = read_hibernated_tabs(profiles_dir, args.id)
+            if saved_tabs:
+                clear_hibernated_tabs(profiles_dir, args.id)
+                for idx, url in enumerate(saved_tabs):
+                    try:
+                        target_page = page if idx == 0 else browser.new_page()
+                        target_page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    except Exception:
+                        pass
             # Keep instance-specific text out of the engine-wide style sheet.
             try:
                 page.evaluate("document.title = " + json.dumps("Cacer · " + label))
@@ -1812,6 +1960,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("stop-all")
     p = sub.add_parser("stop")
     p.add_argument("id")
+    sub.add_parser("hibernate-all")
+    p = sub.add_parser("hibernate")
+    p.add_argument("id")
+    p = sub.add_parser("runtime-prefs")
+    p.add_argument("--performance-mode", choices=["balanced", "low_memory", "performance"], default=None)
+    sub.add_parser("_daemon")
 
     sub.add_parser("status")
 
@@ -1872,6 +2026,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "recovery-list": cmd_recovery_list, "recovery-restore": cmd_recovery_restore,
         "recovery-purge": cmd_recovery_purge,
         "edit": cmd_edit, "launch": cmd_launch, "stop": cmd_stop, "stop-all": cmd_stop_all,
+        "hibernate": cmd_hibernate, "hibernate-all": cmd_hibernate_all,
+        "runtime-prefs": cmd_runtime_prefs, "_daemon": cmd_daemon,
         "font-requirements": cmd_font_requirements,
         "reorder": cmd_reorder,
         "status": cmd_status, "_run": cmd_run,
@@ -1895,7 +2051,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     mutating = {
         "delete", "edit", "reorder", "recovery-restore", "recovery-purge",
         "export", "export-all",
-        "stop", "stop-all", "import", "import-all", "cookies-import",
+        "stop", "stop-all", "hibernate", "hibernate-all", "import", "import-all", "cookies-import",
         "proxy-rename", "proxy-delete", "proxy-set-core",
         "ext-remove",
     }

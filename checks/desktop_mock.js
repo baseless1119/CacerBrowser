@@ -157,6 +157,19 @@ const names = ['法国站 · 目录检查','日语版 · 支付测试','英国�
       case 'install_runtime':window.fontsReady=!window.incomplete;return {path:'mock'};
       case 'runtime_status':return {busy:false};
       case 'launch_identity':return null;
+      case 'hibernate_identity': {
+        const target = rows.find(it => it.id === a.id);
+        if (target) { target.running = false; target.status = 'stopped'; target.hibernated = true; target.hibernated_tabs = 2; }
+        return { stopped: a.id, hibernated: true };
+      }
+      case 'hibernate_all_identities': {
+        for (const it of rows) { if (it.running) { it.running = false; it.status = 'stopped'; it.hibernated = true; it.hibernated_tabs = 1; } }
+        return { count: 1 };
+      }
+      case 'runtime_prefs': return { performance_mode: a.performanceMode || 'balanced' };
+      case 'manager_prefs': return { close_to_tray: false };
+      case 'save_manager_prefs': return { close_to_tray: !!a.closeToTray };
+      case 'hide_to_tray': return null;
       case 'open_profile_dir':return null;
       case 'launch_history':
         if (window.failHistory) throw Error('读取失败 https://test:SECRET_MARKER@localhost/path?token=KEY_MARKER');

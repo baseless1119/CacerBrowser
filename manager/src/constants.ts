@@ -39,7 +39,7 @@ export const VIEW_LABEL: Record<View, string> = {
 export const EVENT_LABEL: Record<string, string> = {
   launch: "启动（旧版）", requested: "已请求启动", ready: "窗口已就绪", failed: "启动失败",
   extension_failed: "扩展同步失败", network_failed: "网络准备失败",
-  cancelled: "取消启动", timeout: "等待超时", stop: "已停止", closed: "关闭窗口", interrupted: "异常退出",
+  cancelled: "取消启动", timeout: "等待超时", stop: "已停止", hibernate: "已休眠", closed: "关闭窗口", interrupted: "异常退出",
 };
 export const EXT_SOURCE_LABEL: Record<string, string> = { engine: "引擎内置", amo: "官方商店", local: "本地导入" };
 

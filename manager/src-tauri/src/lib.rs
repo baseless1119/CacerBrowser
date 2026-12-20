@@ -617,6 +617,7 @@ fn is_read_or_stop_cli(cmd: &str) -> bool {
         "list" | "status" | "history" | "proxy-sources" | "proxy-nodes" | "proxy-discover"
             | "ext-list" | "ext-search" | "recovery-list" | "preview-import"
             | "preview-import-all" | "font-requirements" | "stop" | "stop-all"
+            | "hibernate" | "hibernate-all"
     )
 }
 
@@ -703,6 +704,8 @@ fn list_identities_cached_from_dir(profiles_dir: &Path) -> Vec<Value> {
             "disabled_extensions": cached_strings(&doc["disabled_extensions"]),
             "running": false,
             "pid": Value::Null,
+            "hibernated": dir.join("hibernated-tabs.json").is_file(),
+            "hibernated_tabs": 0,
         });
         rows.push((sort_order, created_at, id, summary));
     }
@@ -1391,6 +1394,87 @@ async fn stop_all_identities() -> Result<Value, String> {
     run_cli_task(vec!["stop-all".into()]).await
 }
 
+#[tauri::command]
+async fn hibernate_identity(id: String) -> Result<Value, String> {
+    let valid_id = validate_id(&id)?.to_string();
+    run_cli_task(vec!["hibernate".into(), valid_id]).await
+}
+
+#[tauri::command]
+async fn hibernate_all_identities() -> Result<Value, String> {
+    run_cli_task(vec!["hibernate-all".into()]).await
+}
+
+#[tauri::command]
+async fn runtime_prefs(performance_mode: Option<String>) -> Result<Value, String> {
+    let mut args = vec!["runtime-prefs".into()];
+    if let Some(mode) = performance_mode.filter(|s| !s.trim().is_empty()) {
+        args.push(format!("--performance-mode={}", mode.trim()));
+    }
+    run_cli_task(args).await
+}
+
+fn manager_prefs_path(root: &Path) -> PathBuf {
+    storage_root(root).join("manager-prefs.json")
+}
+
+fn load_manager_prefs_raw(root: &Path) -> Value {
+    let path = manager_prefs_path(root);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({ "close_to_tray": false }))
+}
+
+#[tauri::command]
+fn manager_prefs() -> Value {
+    load_manager_prefs_raw(&project_root())
+}
+
+#[tauri::command]
+fn save_manager_prefs(close_to_tray: bool) -> Result<Value, String> {
+    let root = project_root();
+    let path = manager_prefs_path(&root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let payload = serde_json::json!({ "close_to_tray": close_to_tray });
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(payload)
+}
+
+#[cfg(windows)]
+fn trim_working_set() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(h_process: isize, min: usize, max: usize) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_working_set() {}
+
+#[tauri::command]
+fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(win) = app.get_webview_window("main") {
+        win.hide().map_err(|e| e.to_string())?;
+        trim_working_set();
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------- proxy subscriptions
 
 #[tauri::command]
@@ -1801,7 +1885,74 @@ async fn inactive_caches() -> Result<Vec<Value>, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri::Manager;
     tauri::Builder::default()
+        .setup(|app| {
+            use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let hibernate_item = MenuItem::with_id(app, "hibernate_all", "休眠全部环境", true, None::<&str>)?;
+            let stop_item = MenuItem::with_id(app, "stop_all", "停止全部环境", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 Cacer", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &hibernate_item, &stop_item, &sep, &quit_item])?;
+            let mut builder = TrayIconBuilder::with_id("cacer-tray")
+                .menu(&menu)
+                .tooltip("Cacer 隐私浏览工作台")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "hibernate_all" => {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = hibernate_all_identities().await;
+                        });
+                    }
+                    "stop_all" => {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = stop_all_identities().await;
+                        });
+                    }
+                    "quit" => app_handle.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                builder = builder.icon(icon);
+            }
+            let _ = builder.build(app);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let close_to_tray = load_manager_prefs_raw(&project_root())["close_to_tray"]
+                    .as_bool()
+                    .unwrap_or(false);
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    trim_working_set();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_identities,
             list_identities_cached,
@@ -1839,6 +1990,12 @@ pub fn run() {
             launch_identity,
             stop_identity,
             stop_all_identities,
+            hibernate_identity,
+            hibernate_all_identities,
+            runtime_prefs,
+            manager_prefs,
+            save_manager_prefs,
+            hide_to_tray,
             system_proxy,
             proxy_sources,
             proxy_nodes,

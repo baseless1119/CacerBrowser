@@ -41,6 +41,9 @@ export default function EnvironmentsView(props: {
   onImport: () => void;
   onLaunch: (id: string) => void;
   onStop: (id: string) => void;
+  onHibernate?: (id: string) => void;
+  onHibernateSelected?: (items: Identity[]) => void;
+  onStaggerLaunch?: (items: Identity[]) => void;
   query: EnvQuery;
   onQuery: (next: EnvQuery) => void;
   verified: boolean;
@@ -99,6 +102,7 @@ export default function EnvironmentsView(props: {
   const page = Math.max(0, Math.min(pages - 1, props.query.page));
   const rows = visible.slice(page * pageSize, (page + 1) * pageSize);
   const active = rows.filter((it) => known(it) && isActive(it));
+  const stoppedRows = visible.filter((it) => known(it) && !isActive(it) && !it.damaged);
   const checked = active.filter((it) => selected.has(it.id));
   const menuTarget = rows.find((it) => it.id === menuOpen?.id && !it.damaged);
   const canDrag = canChange && !props.busy.size && !search.trim() && filter === "all" && !proxy &&
@@ -223,9 +227,20 @@ export default function EnvironmentsView(props: {
           <InfoTip text="点击名称可编辑。未筛选时可拖动行排序。Ctrl+K 搜索，勾选本页中正在使用的环境可批量停止。" />
         </div>
         <div className="heading-actions">
-          {checked.length > 0 &&
+          {checked.length > 0 && (
+            <>
+              {props.onHibernateSelected && (
+                <button className="secondary" disabled={!canChange || props.busy.size > 0}
+                  onClick={() => props.onHibernateSelected!(checked)}>休眠所选 {checked.length} 个</button>
+              )}
+              <button className="secondary" disabled={!canChange || props.busy.size > 0}
+                onClick={() => props.onStopSelected(checked)}>停止所选 {checked.length} 个</button>
+            </>
+          )}
+          {checked.length === 0 && stoppedRows.length >= 2 && props.onStaggerLaunch && (
             <button className="secondary" disabled={!canChange || props.busy.size > 0}
-              onClick={() => props.onStopSelected(checked)}>停止所选 {checked.length} 个</button>}
+              onClick={() => props.onStaggerLaunch!(stoppedRows)}>错峰启动</button>
+          )}
           <PendingButton className="secondary" onClick={props.onImport} disabled={!canChange || props.busy.size > 0}
             busy={props.busy.has("import-file")} idle="导入身份" pending="导入中…" />
           <button className="primary large create-env" onClick={props.onCreate}><PlusIcon size={15} />新建环境</button>
@@ -308,10 +323,10 @@ export default function EnvironmentsView(props: {
                 const issue = props.problems[it.id] || (props.verified && it.last_failure && EVENT_LABEL[it.last_failure]);
                 const name = it.damaged ? `配置异常 · ${it.id}` : duplicates.has(it.name) ? title : it.name || it.id;
                 const action = !known(it) ? "待核对" : stopping ? "停止中" : preparing ? "准备中" :
-                  live ? (it.status === "starting" ? "取消" : issue ? "重试停止" : "停止") : issue ? "重试启动" : "启动";
+                  live ? (it.status === "starting" ? "取消" : issue ? "重试停止" : "停止") : issue ? "重试启动" : it.hibernated ? "唤醒" : "启动";
                 const state = !props.ready && !props.loading && !props.failed ? "待配置" : !known(it) ?
                   (props.verified || props.failed ? "状态未知" : "正在核对") : stopping ? "停止中" : preparing ? "准备中" :
-                  it.status === "starting" ? "启动中" : live ? "运行中" : "已停止";
+                  it.status === "starting" ? "启动中" : live ? "运行中" : it.hibernated ? "已休眠" : "已停止";
                 const device = OS_LABELS[it.os] || it.os;
                 const note = inlineNote(it.note) || `创建于 ${it.created_at?.slice(0, 10) ?? "—"}`;
                 const network = networkLabel(it);
@@ -351,8 +366,9 @@ export default function EnvironmentsView(props: {
                     </td>
                     <td className="env-net-cell"><span className="env-network" title={network}>{network}</span></td>
                     <td>
-                      <span className={`env-state ${state === "运行中" ? "online" : state === "已停止" ? "idle" : "pending"}`}>
-                        <i />{state}
+                      <span className={`env-state ${state === "运行中" ? "online" : state === "已休眠" ? "hibernated" : state === "已停止" ? "idle" : "pending"}`}
+                        title={it.hibernated && it.hibernated_tabs ? `已保存 ${it.hibernated_tabs} 个标签页，点击唤醒恢复` : undefined}>
+                        <i />{state}{it.hibernated && !live && it.hibernated_tabs ? ` (${it.hibernated_tabs})` : ""}
                       </span>
                       {issue && <small className="env-issue">{issue}</small>}
                     </td>
@@ -391,6 +407,7 @@ export default function EnvironmentsView(props: {
       {menuOpen && menuTarget && (
         <div ref={menuRef} className="row-menu" role="menu" aria-label={displayName(menuTarget)} onKeyDown={menuKeys}>
           {renderMenuItem("编辑配置", props.onEdit)}
+          {isActive(menuTarget) && props.onHibernate && renderMenuItem("休眠（保留标签页）", (item) => props.onHibernate!(item.id))}
           {renderMenuItem("复制为新环境", props.onClone)}
           {renderMenuItem("导出身份 (.sfx)", props.onExport)}
           {renderMenuItem("导出 Cookie (.json)", props.onExportCookies)}

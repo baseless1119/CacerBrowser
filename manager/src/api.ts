@@ -28,6 +28,8 @@ export interface Identity {
   last_failure?: "failed" | "interrupted" | "network_failed" | "extension_failed";
   status?: "stopped" | "starting" | "running" | string;
   pid: number | null;
+  hibernated?: boolean;
+  hibernated_tabs?: number;
 }
 
 export interface CreateRequest {
@@ -348,6 +350,28 @@ export async function stopIdentity(id: string): Promise<void> {
 export async function stopAllIdentities(): Promise<{ count: number }> {
   return await invoke<{ count: number }>("stop_all_identities");
 }
+
+export async function hibernateIdentity(id: string): Promise<{ stopped: string; hibernated: boolean }> {
+  return await invoke("hibernate_identity", { id });
+}
+
+export async function hibernateAllIdentities(): Promise<{ count: number }> {
+  return await invoke<{ count: number }>("hibernate_all_identities");
+}
+
+export type PerformanceMode = "balanced" | "low_memory" | "performance";
+
+export async function runtimePrefs(performanceMode?: PerformanceMode): Promise<{ performance_mode: PerformanceMode }> {
+  return await invoke("runtime_prefs", { performanceMode: performanceMode ?? null });
+}
+
+export interface ManagerPrefs {
+  close_to_tray: boolean;
+}
+
+export const managerPrefs = () => invoke<ManagerPrefs>("manager_prefs");
+export const saveManagerPrefs = (closeToTray: boolean) => invoke<ManagerPrefs>("save_manager_prefs", { closeToTray });
+export const hideToTray = () => invoke<void>("hide_to_tray");
 
 export async function systemProxy(): Promise<SystemProxy> {
   return await invoke<SystemProxy>("system_proxy");

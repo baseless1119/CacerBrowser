@@ -1364,17 +1364,63 @@ def _select_proxy(
     return None
 
 
+GLOBAL_CORE_SOURCE = "__global__"
+
+
+def _global_core_paths(root: Path, *, create: bool = True):
+    base = Path(root) / "mihomo"
+    workdir = base / "global"
+    if create:
+        workdir.mkdir(parents=True, exist_ok=True)
+    return (
+        base / "global.json",
+        workdir / "config.yaml",
+        workdir / "mihomo.log",
+        workdir,
+    )
+
+
+def _load_global_core_state(root: Path) -> Optional[Dict[str, Any]]:
+    path, *_ = _global_core_paths(root, create=False)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _save_global_core_state(root: Path, state: Dict[str, Any]) -> None:
+    path, *_ = _global_core_paths(root)
+    write_text_atomic(path, json.dumps(state, indent=2, ensure_ascii=False))
+
+
+def _delete_global_core_state(root: Path) -> None:
+    path, *_ = _global_core_paths(root, create=False)
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _shared_runtime_config(
     config: Dict[str, Any],
     entries: Dict[str, Dict[str, Any]],
     api_port: int,
     secret: str,
+    *,
+    configs_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     proxies: List[Dict[str, Any]] = []
     listeners: List[Dict[str, Any]] = []
     for identity_id, entry in entries.items():
         alias = str(entry.get("alias") or f"SHADOWFOX-{identity_id}")
-        proxy = _select_proxy(config, str(entry.get("node") or ""), alias)
+        src_name = str(entry.get("source") or "")
+        src_config = (configs_by_source.get(src_name) if configs_by_source and src_name else config)
+        if not src_config:
+            continue
+        proxy = _select_proxy(src_config, str(entry.get("node") or ""), alias)
         if proxy is None:
             continue  # node disappeared from the subscription after a refresh
         proxies.append(proxy)
@@ -1387,23 +1433,16 @@ def _shared_runtime_config(
             # environments on the same core from sharing an exit.
             "proxy": alias,
         })
-    # Deliberately no DNS block: a profile's fake-ip setup only makes sense
-    # with TUN + rules. Through a SOCKS inbound we want mihomo to forward the
-    # hostname to the outbound and use the system resolver for node domains.
     return {
         "bind-address": "127.0.0.1",
         "allow-lan": False,
         "mode": "rule",
         "log-level": "warning",
         "ipv6": False,
-        # The control API is how a second helper adds its listener without
-        # restarting the core (and without dropping the first browser).
         "external-controller": f"127.0.0.1:{api_port}",
         "secret": secret,
         "proxies": proxies,
         "listeners": listeners,
-        # No inbound uses the rule set when every listener pins a proxy; keep
-        # a harmless catch-all so mihomo has a valid rule list anyway.
         "rules": ["MATCH,DIRECT"],
     }
 
@@ -1456,15 +1495,36 @@ def _tail(path: Path, lines: int = 8) -> str:
     return "\n".join(text.splitlines()[-lines:]).strip()
 
 
-def _entry(identity_id: str, node_name: str, port: int) -> Dict[str, Any]:
+def _entry(identity_id: str, node_name: str, port: int, source_name: str = "") -> Dict[str, Any]:
     return {
         "port": int(port),
         "node": node_name,
+        "source": source_name,
         "alias": f"SHADOWFOX-{identity_id}",
-        # The helper process that asked for this listener; a dead owner means
-        # the browser crashed without releasing and the entry can be pruned.
+        # The owner process (daemon or legacy helper) that requested this listener.
         "owner": os.getpid(),
     }
+
+
+def _load_configs_for_entries(
+    root: Path,
+    entries: Dict[str, Dict[str, Any]],
+    *,
+    default_source: str = "",
+    default_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    cache: Dict[str, Dict[str, Any]] = {}
+    if default_source and default_config is not None:
+        cache[default_source] = default_config
+    for entry in entries.values():
+        src = str(entry.get("source") or default_source)
+        if not src or src in cache:
+            continue
+        try:
+            cache[src] = load_source(root, src)
+        except (OSError, ValueError):
+            pass
+    return cache
 
 
 def _write_core_config(
@@ -1475,10 +1535,18 @@ def _write_core_config(
     entries: Dict[str, Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Regenerate the runtime YAML; returns the runtime dict that was written."""
-    _, config_path, _, _ = _core_paths(root, source_name)
-    runtime = _shared_runtime_config(
-        config, entries, int(state["api_port"]), str(state["secret"])
-    )
+    if source_name == GLOBAL_CORE_SOURCE:
+        _, config_path, _, _ = _global_core_paths(root)
+        configs = _load_configs_for_entries(root, entries)
+        runtime = _shared_runtime_config(
+            config, entries, int(state["api_port"]), str(state["secret"]),
+            configs_by_source=configs,
+        )
+    else:
+        _, config_path, _, _ = _core_paths(root, source_name)
+        runtime = _shared_runtime_config(
+            config, entries, int(state["api_port"]), str(state["secret"])
+        )
     write_text_atomic(
         config_path, _yaml().safe_dump(runtime, allow_unicode=True, sort_keys=False)
     )
@@ -1494,7 +1562,11 @@ def _apply_core_config(
 ) -> bool:
     """Push a regenerated config to the live core; False means restart it."""
     _write_core_config(root, source_name, state, config, entries)
-    config_path = _core_paths(root, source_name)[1]
+    config_path = (
+        _global_core_paths(root)[1]
+        if source_name == GLOBAL_CORE_SOURCE
+        else _core_paths(root, source_name)[1]
+    )
     try:
         _api_call(state, "PUT", "/configs?force=true", {"path": str(config_path)})
         return True
@@ -1521,7 +1593,11 @@ def _spawn_core(
     entries: Dict[str, Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Start a fresh core for all `entries`; returns its persisted state."""
-    _, config_path, log_path, workdir = _core_paths(root, source_name)
+    _, config_path, log_path, workdir = (
+        _global_core_paths(root)
+        if source_name == GLOBAL_CORE_SOURCE
+        else _core_paths(root, source_name)
+    )
     workdir.mkdir(parents=True, exist_ok=True)
     _ensure_geo(workdir, root)
     state: Dict[str, Any] = {
@@ -1535,13 +1611,10 @@ def _spawn_core(
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     runtime = _write_core_config(root, source_name, state, config, entries)
-    # Wait only for the listeners that actually made it into the config: a
-    # node that vanished from the subscription is skipped there.
     ports = [int(listener["port"]) for listener in runtime.get("listeners") or []]
     creationflags = 0
     if os.name == "nt":
         creationflags = subprocess.CREATE_NO_WINDOW
-    # Truncate mihomo.log on each fresh core start so logs never grow without bound.
     log_file = open(log_path, "wb")
     try:
         proc = subprocess.Popen(
@@ -1564,7 +1637,10 @@ def _spawn_core(
                     message += f"：{detail[-600:]}"
                 raise RuntimeError(message)
             if _core_alive(state) and all(_wait_port(port, 0.2) for port in ports):
-                _save_core_state(root, source_name, state)
+                if source_name == GLOBAL_CORE_SOURCE:
+                    _save_global_core_state(root, state)
+                else:
+                    _save_core_state(root, source_name, state)
                 return state
             time.sleep(0.2)
         stop_mihomo(proc.pid)
@@ -1593,13 +1669,7 @@ def acquire_mihomo(
     source_name: str,
     node_name: str,
 ) -> MihomoHandle:
-    """Attach this identity to the shared core for its subscription.
-
-    Starts the core on first use, otherwise adds a listener on a free port.
-    Returns once the identity's own inbound accepts connections; the caller
-    must later call release_mihomo() so the listener (and, when it was the
-    last one, the core) goes away.
-    """
+    """Attach this identity to the single global mihomo core across all subscriptions."""
     root = data_root(profiles_dir)
     core = find_core(root)
     if core is None:
@@ -1612,10 +1682,8 @@ def acquire_mihomo(
 
     with _core_lock(root):
         entries: Dict[str, Dict[str, Any]] = {}
-        state = _load_core_state(root, source_name)
+        state = _load_global_core_state(root)
         if not _core_alive(state):
-            # Never taskkill this pid: an unresponsive state file may point at
-            # a pid the OS reused for an unrelated process.
             state = None
         if state is not None:
             entries = {
@@ -1628,10 +1696,10 @@ def acquire_mihomo(
                     entries.pop(key)
             existing = entries.get(identity_id) or {}
             port = int(existing.get("port") or 0) or _free_port()
-            entries[identity_id] = _entry(identity_id, node_name, port)
-            if _apply_core_config(root, source_name, state, config, entries) and _wait_port(port, 5):
+            entries[identity_id] = _entry(identity_id, node_name, port, source_name=source_name)
+            if _apply_core_config(root, GLOBAL_CORE_SOURCE, state, config, entries) and _wait_port(port, 5):
                 state["identities"] = entries
-                _save_core_state(root, source_name, state)
+                _save_global_core_state(root, state)
                 return MihomoHandle(
                     pid=int(state.get("pid") or 0),
                     port=port,
@@ -1639,14 +1707,12 @@ def acquire_mihomo(
                     log_path=Path(state["log_path"]),
                     source=source_name,
                 )
-            # Reload failed: reap this core and start a fresh one with the
-            # merged listener set (the other helpers reconnect automatically).
             stop_mihomo(int(state.get("pid") or 0))
-            _delete_core_state(root, source_name)
+            _delete_global_core_state(root)
         else:
-            entries = {identity_id: _entry(identity_id, node_name, _free_port())}
+            entries = {identity_id: _entry(identity_id, node_name, _free_port(), source_name=source_name)}
 
-        state = _spawn_core(root, core, source_name, config, entries)
+        state = _spawn_core(root, core, GLOBAL_CORE_SOURCE, config, entries)
         port = int(state["identities"][identity_id]["port"])
         return MihomoHandle(
             pid=int(state.get("pid") or 0),
@@ -1682,18 +1748,23 @@ def release_mihomo(
 
 def _release_locked(root: Path, identity_id: str, source_name: Optional[str]) -> None:
     candidates: List[Dict[str, Any]] = []
+    global_state = _load_global_core_state(root)
+    if global_state is not None:
+        candidates.append(global_state)
     if source_name:
         state = _load_core_state(root, source_name)
         if state is not None:
             candidates.append(state)
     else:
-        for path in _cores_dir(root).glob("*.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(data, dict):
-                candidates.append(data)
+        cores = Path(root) / "mihomo" / "cores"
+        if cores.is_dir():
+            for path in cores.glob("*.json"):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(data, dict):
+                    candidates.append(data)
 
     for state in candidates:
         source = str(state.get("source") or "")
@@ -1707,13 +1778,20 @@ def _release_locked(root: Path, identity_id: str, source_name: Optional[str]) ->
         if not entries:
             if _core_alive(state):
                 stop_mihomo(int(state.get("pid") or 0))
-            if source:
+            if source == GLOBAL_CORE_SOURCE:
+                _delete_global_core_state(root)
+            elif source:
                 _delete_core_state(root, source)
+            return
+        if source == GLOBAL_CORE_SOURCE:
+            if _apply_core_config(root, GLOBAL_CORE_SOURCE, state, {}, entries):
+                state["identities"] = entries
+                _save_global_core_state(root, state)
             return
         try:
             config = load_source(root, source)
         except (OSError, ValueError):
-            return  # subscription gone: keep the remaining listeners as-is
+            return
         if _apply_core_config(root, source, state, config, entries):
             state["identities"] = entries
             _save_core_state(root, source, state)

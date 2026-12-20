@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { inactiveCaches, type CacheEntry, type DataOverview, type EnvironmentCheck, type UpdateInfo } from "../api";
+import { inactiveCaches, type CacheEntry, type DataOverview, type EnvironmentCheck, type PerformanceMode, type UpdateInfo } from "../api";
 import { cleanError, formatSize, formatStamp, type SettingsTab } from "../constants";
 import InfoTip from "../InfoTip";
 import { EnvChecks, FieldLabel, PendingButton, SectionTitle, type EnvCardAction } from "../components/Ui";
@@ -69,6 +69,13 @@ export default function SettingsView(props: {
   onTestDownloadProxy: (proxy: string) => Promise<{ ok: boolean; text: string }>;
   onCopyGuide: () => void;
   onDownloadStandalone: () => void;
+  performanceMode?: PerformanceMode;
+  onPerformanceMode?: (mode: PerformanceMode) => void;
+  closeToTray?: boolean;
+  onCloseToTray?: (enabled: boolean) => void;
+  onHideToTray?: () => void;
+  runningCount?: number;
+  onHibernateAll?: () => void;
 }) {
   const [proxyDraft, setProxyDraft] = useState(props.downloadProxy);
   const [proxyTesting, setProxyTesting] = useState(false);
@@ -258,6 +265,59 @@ export default function SettingsView(props: {
               <span>{proxyHint.ok ? "✓" : "!"}</span>
               <span>{proxyHint.text}</span>
             </div>
+          )}
+
+          {props.onPerformanceMode && (
+            <>
+              <div className="section-spacer" />
+              <SectionTitle tip="多开浏览器时共享单个守护协调器与全局单个 mihomo 内核。这些参数仅调整 Firefox 内部进程与内存缓存上限，不影响任何指纹属性。">
+                多开与内存优化
+              </SectionTitle>
+              <div className="seg" style={{ marginBottom: 8 }}>
+                {([
+                  ["balanced", "均衡（推荐）"],
+                  ["low_memory", "省内存多开"],
+                  ["performance", "高性能"],
+                ] as const).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className={(props.performanceMode ?? "balanced") === value ? "seg-on" : "seg-off"}
+                    disabled={props.runtimeBusy}
+                    onClick={() => props.onPerformanceMode!(value)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className="dialog-text" style={{ fontSize: 12, marginBottom: 12 }}>
+                {(props.performanceMode ?? "balanced") === "low_memory"
+                  ? "省内存多开：单环境限制 2 个内容进程、32 MB 内存缓存并禁用页面回退缓存（bfcache），适合同时开 6–20 个环境。"
+                  : props.performanceMode === "performance"
+                    ? "高性能：保留浏览器默认进程数与无上限内存缓存，适合少量环境高流畅度使用。"
+                    : "均衡：单环境限制 4 个内容进程、64 MB 内存缓存并开启低内存标签页自动卸载，下次启动生效。"}
+              </p>
+              <div className="settings-actions">
+                {props.onCloseToTray && (
+                  <label className="inline-toggle-label">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(props.closeToTray)}
+                      onChange={(e) => props.onCloseToTray!(e.target.checked)}
+                    />
+                    <span>关闭主窗口时最小化到系统托盘（隐藏后台降低管理端内存）</span>
+                  </label>
+                )}
+                {props.onHideToTray && (
+                  <button type="button" className="secondary" onClick={props.onHideToTray}>立即收起到托盘</button>
+                )}
+                {props.onHibernateAll && (props.runningCount ?? 0) > 0 && (
+                  <button type="button" className="secondary" onClick={props.onHibernateAll}>
+                    休眠全部运行中环境（{props.runningCount}）
+                  </button>
+                )}
+              </div>
+            </>
           )}
 
           <details className="compact-details" open={props.manualOpen} onToggle={(e) => props.onManualOpen(e.currentTarget.open)}>

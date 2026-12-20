@@ -2,8 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactM
 import { ListChecks, Trash2 } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import {
-  ClashConfig, CreateRequest, DataOverview, EditRequest, ExtensionItem, ExtensionSearchResult, Identity, ProxySource,
-  cancelRuntime, installRuntime, listIdentitiesCached, openProfileDir, prepareRuntime, runtimeStatus, setupLocalPython, pickPythonPath, pickDialog, revealPath, type RuntimeStatus,
+  ClashConfig, CreateRequest, DataOverview, EditRequest, ExtensionItem, ExtensionSearchResult, Identity, ProxySource, type PerformanceMode,
+  cancelRuntime, hideToTray, hibernateIdentity, installRuntime, listIdentitiesCached, managerPrefs, openProfileDir, prepareRuntime, runtimePrefs, runtimeStatus, saveManagerPrefs, setupLocalPython, pickPythonPath, pickDialog, revealPath, type RuntimeStatus,
   checkUpdate, downloadUpdate, updateStartup, updateStatus, cancelUpdate, installUpdate, type UpdateInfo, type UpdateStatus,
   saveDownloadSettings, downloadSettings, testDownloadProxy, importRuntimeArchive, openRuntimeDownloadsDir, fontOverview, type FontOverview,
   previewRestore, restoreEntry, type RecoveryEntry, type RestorePlan,
@@ -143,6 +143,8 @@ export default function App() {
   const [fontLoading, setFontLoading] = useState(false);
   const fontRequest = useRef(0);
   const [savedDownloadProxy, setSavedDownloadProxy] = useState("");
+  const [performanceMode, setPerformanceMode] = useState<PerformanceMode>("balanced");
+  const [closeToTray, setCloseToTray] = useState(false);
   const downloadSettingsVersion = useRef(0);
 
   // Proxy, Extensions, Data, History
@@ -253,6 +255,8 @@ export default function App() {
     downloadSettings().then((s) => {
       if (settingsVersion === downloadSettingsVersion.current) setSavedDownloadProxy(s.proxy || "");
     }).catch((e) => dialogs.showError(e, "无法读取管理器下载设置"));
+    managerPrefs().then((p) => setCloseToTray(Boolean(p.close_to_tray))).catch(() => {});
+    runtimePrefs().then((p) => { if (p?.performance_mode) setPerformanceMode(p.performance_mode); }).catch(() => {});
   }, []);
   useEffect(() => {
     if (view === "fonts") loadFontPlan();
@@ -1482,6 +1486,87 @@ export default function App() {
     }, "撤销移除失败");
   }
 
+  async function handlePerformanceMode(mode: PerformanceMode) {
+    try {
+      const res = await runtimePrefs(mode);
+      setPerformanceMode(res.performance_mode);
+      dialogs.showToast(
+        mode === "low_memory" ? "已切换为省内存多开模式（下次启动环境生效）"
+          : mode === "performance" ? "已切换为高性能模式（下次启动环境生效）"
+            : "已切换为均衡模式（下次启动环境生效）",
+      );
+    } catch (e) { dialogs.showError(e, "切换性能模式失败"); }
+  }
+
+  async function handleCloseToTray(enabled: boolean) {
+    try {
+      const res = await saveManagerPrefs(enabled);
+      setCloseToTray(Boolean(res.close_to_tray));
+    } catch (e) { dialogs.showError(e, "保存托盘设置失败"); }
+  }
+
+  async function hibernateTargets(targets: Identity[]) {
+    if (!targets.length) return;
+    const { confirmed } = await dialogs.showConfirm({
+      title: `休眠 ${targets.length} 个环境？`,
+      message: "将保存每个环境当前打开的网页标签并正常关闭浏览器，释放全部运行内存。下次点击「唤醒」自动恢复标签页。",
+      confirmLabel: "立即休眠",
+    });
+    if (!confirmed) return;
+    await withBusy("stop-all", async () => {
+      let ok = 0;
+      const failed: string[] = [];
+      for (const it of targets) {
+        try {
+          await hibernateIdentity(it.id);
+          ok++;
+        } catch (e) {
+          failed.push(`${displayName(it)}（${cleanError(e)}）`);
+        }
+      }
+      if (failed.length) {
+        dialogs.showToast(`已休眠 ${ok} 个，失败 ${failed.length} 个`, "warning");
+      } else {
+        dialogs.showToast(`已休眠 ${ok} 个环境，内存已释放`);
+      }
+    }, "休眠失败");
+  }
+
+  async function staggerLaunchTargets(targets: Identity[]) {
+    if (!targets.length) return;
+    if (!environmentRef.current?.ready) {
+      dialogs.showToast("请先完成运行环境初始化", "warning");
+      return;
+    }
+    const maxBatch = Math.min(targets.length, 20);
+    const { confirmed } = await dialogs.showConfirm({
+      title: `错峰启动 ${maxBatch} 个环境？`,
+      message: "将每隔 600ms 依次启动，共享同一守护协调器与代理内核，避免瞬间 CPU / 磁盘 IO 尖峰。",
+      confirmLabel: `开始启动（${maxBatch}）`,
+    });
+    if (!confirmed) return;
+    const finish = jobs.start(`错峰启动 ${maxBatch} 个环境`);
+    let started = 0;
+    const failed: string[] = [];
+    for (let i = 0; i < maxBatch; i++) {
+      const it = targets[i];
+      finish("working", `正在启动 ${i + 1}/${maxBatch}：${displayName(it)}`);
+      try {
+        const ok = await launchPrepared(it.id);
+        if (ok) started++;
+      } catch (e) {
+        failed.push(`${displayName(it)}（${cleanError(e)}）`);
+      }
+      if (i + 1 < maxBatch) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+    }
+    await refresh(true);
+    const summary = `已提交启动 ${started} 个${failed.length ? `，失败 ${failed.length} 个` : ""}`;
+    finish(failed.length ? "failed" : "done", [summary, ...failed].join("\n"));
+    dialogs.showToast(summary, failed.length ? "warning" : "success");
+  }
+
   async function stopTargets(targets: Identity[], reason = "") {
     const active = targets.filter(isActive);
     if (!active.length || busyRef.current.size || active.some(isUnknown)) return false;
@@ -1725,6 +1810,9 @@ export default function App() {
               onImport={importIdentityFile}
               onLaunch={(id) => withBusy(`launch-${id}`, () => launchPrepared(id), "启动失败")}
               onStop={(id) => withBusy(`stop-${id}`, () => stopIdentity(id), "停止失败")}
+              onHibernate={(id) => withBusy(`stop-${id}`, () => hibernateIdentity(id), "休眠失败")}
+              onHibernateSelected={hibernateTargets}
+              onStaggerLaunch={staggerLaunchTargets}
               query={query}
               onQuery={setQuery}
               verified={verified && !installing}
@@ -1785,6 +1873,13 @@ export default function App() {
               onTestDownloadProxy={testProxyResult}
               onCopyGuide={copyGuide}
               onDownloadStandalone={() => void setupRuntime("python")}
+              performanceMode={performanceMode}
+              onPerformanceMode={(mode) => void handlePerformanceMode(mode)}
+              closeToTray={closeToTray}
+              onCloseToTray={(enabled) => void handleCloseToTray(enabled)}
+              onHideToTray={() => void hideToTray().catch((e) => dialogs.showError(e, "收起到托盘失败"))}
+              runningCount={runningList.length}
+              onHibernateAll={() => void hibernateTargets(runningList)}
             />
           )}
 
@@ -1804,7 +1899,10 @@ export default function App() {
                 <div className="section-title-row block-title-row">
                   <h3 className="block-title">正在运行与启动中</h3>
                   {runningList.length > 0 && (
-                    <PendingButton className="secondary danger-text compact-btn" onClick={() => stopTargets(runningList)} disabled={busy.size > 0 || unknown} busy={busy.has("stop-all")} idle="全部停止" pending="停止中…" />
+                    <div className="row-actions">
+                      <PendingButton className="secondary compact-btn" onClick={() => hibernateTargets(runningList)} disabled={busy.size > 0 || unknown} busy={false} idle="全部休眠" pending="休眠中…" />
+                      <PendingButton className="secondary danger-text compact-btn" onClick={() => stopTargets(runningList)} disabled={busy.size > 0 || unknown} busy={busy.has("stop-all")} idle="全部停止" pending="停止中…" />
+                    </div>
                   )}
                 </div>
                 {runningList.length === 0
@@ -2095,9 +2193,21 @@ export default function App() {
             systemProxyServer={sysProxyServer}
           />
           <section className="edit-section">
-            <SectionTitle tip="开关仅在下一次启动时决定是否加载该扩展，不重建环境指纹，不影响 Cookie 与登录状态。">
-              浏览器扩展
-            </SectionTitle>
+            <div className="sub-label-bar">
+              <SectionTitle tip="开关仅在下一次启动时决定是否加载该扩展，不重建环境指纹，不影响 Cookie 与登录状态。关闭不常用扩展可为每个环境省约 40–80 MB 内存。">
+                浏览器扩展
+              </SectionTitle>
+              {extItems.length >= 2 && (
+                <div className="sub-inline-actions">
+                  <button type="button" className="inline-link-btn" onClick={() => setEditForm((prev) => ({ ...prev, disabled_extensions: extItems.map((x) => x.slug) }))}>
+                    轻量（全关）
+                  </button>
+                  <button type="button" className="inline-link-btn" onClick={() => setEditForm((prev) => ({ ...prev, disabled_extensions: [] }))}>
+                    全部开启
+                  </button>
+                </div>
+              )}
+            </div>
             {extItems.length === 0
               ? <div className="empty-mini compact-empty">暂无已安装扩展（可在左侧「扩展中心」安装）</div>
               : <div className="ext-toggles">{extItems.map((item) => {

@@ -367,6 +367,49 @@ def host_downloads_dir() -> Path:
         return Path.home()
 
 
+PERFORMANCE_MODES = ("balanced", "low_memory", "performance")
+
+
+def performance_prefs(mode: str, memory_cache_enabled: bool = True) -> Dict[str, Any]:
+    """Internal Gecko memory-scheduling prefs (zero fingerprint surface)."""
+    normalized = (mode or "balanced").strip().lower()
+    if normalized == "performance":
+        return {}
+    if normalized == "low_memory":
+        prefs: Dict[str, Any] = {
+            "dom.ipc.processCount": 2,
+            "dom.ipc.processCount.webIsolated": 1,
+            "browser.sessionhistory.max_total_viewers": 0,
+            "browser.tabs.unloadOnLowMemory": True,
+            "javascript.options.mem.gc_incremental": True,
+            "javascript.options.mem.gc_compacting": True,
+        }
+        if memory_cache_enabled:
+            prefs["browser.cache.memory.capacity"] = 32768  # 32 MB
+        return prefs
+    # balanced (default)
+    prefs = {
+        "dom.ipc.processCount": 4,
+        "dom.ipc.processCount.webIsolated": 2,
+        "browser.sessionhistory.max_total_viewers": 2,
+        "browser.tabs.unloadOnLowMemory": True,
+        "javascript.options.mem.gc_incremental": True,
+        "javascript.options.mem.gc_compacting": True,
+    }
+    if memory_cache_enabled:
+        prefs["browser.cache.memory.capacity"] = 65536  # 64 MB
+    return prefs
+
+
+def _load_performance_mode(profiles_dir: Path) -> str:
+    try:
+        from .proxy import data_root, load_settings
+        mode = str(load_settings(data_root(profiles_dir)).get("performance_mode") or "balanced")
+        return mode if mode in PERFORMANCE_MODES else "balanced"
+    except Exception:
+        return "balanced"
+
+
 def build_launch_options(
     identity,
     *,
@@ -374,6 +417,7 @@ def build_launch_options(
     proxy_override: Optional[str] = None,
     marker_label: Optional[str] = None,
     preview: bool = False,
+    performance_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """All Camoufox() kwargs for launching this identity headed.
 
@@ -452,6 +496,8 @@ def build_launch_options(
         # Restoring the stock Firefox memory cache is a pure performance win;
         # operators can opt out per identity.
         user_prefs["browser.cache.memory.enable"] = True
+    eff_mode = performance_mode or ("balanced" if preview else _load_performance_mode(profiles_dir))
+    user_prefs.update(performance_prefs(eff_mode, memory_cache_enabled=bool(identity.launcher.memory_cache)))
     # The engine's de-bloat cfg disables the built-in password manager
     # (signon.rememberSignons=false). Turn it back on so accounts typed into
     # a site can be stored in this environment: Firefox writes logins.json +
