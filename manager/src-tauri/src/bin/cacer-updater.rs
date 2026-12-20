@@ -60,7 +60,14 @@ fn parse_args() -> Result<Args, String> {
     let install_dir = install_dir.ok_or("missing --install-dir")?;
     let patch_zip = patch_zip.ok_or("missing --patch")?;
     let launch_exe = launch_exe.unwrap_or_else(|| install_dir.join("cacer-manager.exe"));
-    if launch_exe != install_dir.join("cacer-manager.exe") { return Err("启动目标无效".into()); }
+    let expected_exe = install_dir.join("cacer-manager.exe");
+    let same_exe = match (launch_exe.canonicalize(), expected_exe.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => launch_exe.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(
+            &expected_exe.to_string_lossy().replace('/', "\\"),
+        ),
+    };
+    if !same_exe { return Err("启动目标无效".into()); }
     let data_root = data.unwrap_or_else(|| default_data_root(&install_dir));
     Ok(Args { install_dir, patch_zip, launch_exe, data_root, sha256 })
 }
@@ -123,11 +130,37 @@ fn backup_file(install_dir: &Path, backup_dir: &Path, rel: &Path) -> Result<bool
 
 fn rollback(install_dir: &Path, backup_dir: &Path, applied: &[(PathBuf, bool)]) -> Result<(), String> {
     let mut errors = Vec::new();
-    for (rel, existed) in applied.iter().rev() {
+    for (idx, (rel, existed)) in applied.iter().rev().enumerate() {
         let src = backup_dir.join(rel);
         let dst = install_dir.join(rel);
         let result = if *existed {
-            fs::copy(&src, &dst).map(|_| ())
+            let mut last_err = None;
+            let mut ok = false;
+            for attempt in 0..10 {
+                let tmp = backup_dir.join(format!("rollback-{idx}.tmp"));
+                let step = (|| -> Result<(), std::io::Error> {
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&src, &tmp)?;
+                    if let Ok(f) = File::open(&tmp) {
+                        let _ = f.sync_all();
+                    }
+                    fs::rename(&tmp, &dst)?;
+                    Ok(())
+                })();
+                match step {
+                    Ok(()) => { ok = true; break; }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        last_err = Some(e);
+                        if attempt + 1 < 10 {
+                            thread::sleep(Duration::from_millis(150));
+                        }
+                    }
+                }
+            }
+            if ok { Ok(()) } else { Err(last_err.unwrap()) }
         } else {
             fs::remove_file(&dst).or_else(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
@@ -138,6 +171,27 @@ fn rollback(install_dir: &Path, backup_dir: &Path, applied: &[(PathBuf, bool)]) 
         }
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("，")) }
+}
+
+fn collect_obsolete_py_files(dir: &Path, install_root: &Path, keep: &HashSet<String>, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("无法检查旧文件：{e}"))? {
+        let item = entry.map_err(|e| format!("无法读取旧文件：{e}"))?;
+        let p = item.path();
+        let ftype = item.file_type().map_err(|e| format!("无法读取文件类型：{e}"))?;
+        if ftype.is_dir() {
+            collect_obsolete_py_files(&p, install_root, keep, out)?;
+        } else if ftype.is_file()
+            && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("py"))
+        {
+            if let Ok(rel) = p.strip_prefix(install_root) {
+                let norm = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                if !keep.contains(&norm) {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -162,7 +216,7 @@ fn apply_patch(args: &Args) -> Result<Applied, String> {
             if n == 0 { break; }
             hash.update(&buf[..n]);
         }
-        if format!("{:x}", hash.finalize()) != *expected {
+        if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
             return Err("补丁包已改变，请重新下载更新".into());
         }
         file.rewind().map_err(|e| e.to_string())?;
@@ -170,9 +224,11 @@ fn apply_patch(args: &Args) -> Result<Applied, String> {
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("无效的补丁压缩包：{e}"))?;
 
     // Validate all entries before touching any file on disk.
+    const MAX_PATCH_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
+    let mut total_uncompressed = 0u64;
     let mut entries: Vec<(usize, PathBuf)> = Vec::new();
     let mut seen = HashSet::new();
-    let mut new_core_files: HashSet<PathBuf> = HashSet::new();
+    let mut new_core_files: HashSet<String> = HashSet::new();
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| format!("读取补丁条目失败：{e}"))?;
         let raw_name = entry.name().to_string();
@@ -182,12 +238,20 @@ fn apply_patch(args: &Args) -> Result<Applied, String> {
         if !is_allowed_patch_entry(&raw_name) {
             continue;
         }
+        if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            return Err(format!("补丁包含不允许的符号链接：{raw_name}"));
+        }
+        total_uncompressed = total_uncompressed.checked_add(entry.size()).ok_or("补丁解压大小溢出")?;
+        if total_uncompressed > MAX_PATCH_UNCOMPRESSED {
+            return Err("补丁解压体积超过安全限制".into());
+        }
         let rel = safe_relative_path(&raw_name).ok_or_else(|| format!("补丁包含非法路径：{raw_name}"))?;
-        if !seen.insert(rel.to_string_lossy().to_lowercase()) {
+        let norm_lower = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if !seen.insert(norm_lower.clone()) {
             return Err(format!("补丁包含重复项：{}", rel.display()));
         }
-        if raw_name.replace('\\', "/").starts_with("resources/core/") {
-            new_core_files.insert(rel.clone());
+        if norm_lower.starts_with("resources/core/") {
+            new_core_files.insert(norm_lower);
         }
         entries.push((i, rel));
     }
@@ -228,19 +292,17 @@ fn apply_patch(args: &Args) -> Result<Applied, String> {
             applied.push((rel.clone(), existed));
         }
 
-        // Clean up obsolete .py files inside resources/core if any were removed in the new version.
+        // Clean up obsolete .py files inside resources/core (recursively, case-insensitive) if removed in the new version.
         let core_dir = args.install_dir.join("resources").join("core");
         if core_dir.is_dir() && !new_core_files.is_empty() {
-            for entry in fs::read_dir(&core_dir).map_err(|e| format!("无法检查旧文件：{e}"))? {
-                let item = entry.map_err(|e| format!("无法读取旧文件：{e}"))?;
-                let p = item.path();
-                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py") {
-                    let rel = Path::new("resources").join("core").join(item.file_name());
-                    if !new_core_files.contains(&rel) && backup_file(&args.install_dir, &backup_dir, &rel)? {
-                        append_change(&mut journal, &rel, true)?;
-                        fs::remove_file(&p).map_err(|e| format!("无法移除旧文件（{}）：{e}", rel.display()))?;
-                        applied.push((rel, true));
-                    }
+            let mut obsolete = Vec::new();
+            collect_obsolete_py_files(&core_dir, &args.install_dir, &new_core_files, &mut obsolete)?;
+            for rel in obsolete {
+                let p = args.install_dir.join(&rel);
+                if backup_file(&args.install_dir, &backup_dir, &rel)? {
+                    append_change(&mut journal, &rel, true)?;
+                    fs::remove_file(&p).map_err(|e| format!("无法移除旧文件（{}）：{e}", rel.display()))?;
+                    applied.push((rel, true));
                 }
             }
         }
@@ -277,7 +339,10 @@ fn restart(args: &Args, backup: &Path) -> Startup {
     loop {
         if backup.join("startup-ok").is_file() { return Startup::Ready; }
         match child.try_wait() {
-            Ok(Some(_)) => return Startup::Failed("新版在界面就绪前退出".into()),
+            Ok(Some(_)) => {
+                if backup.join("startup-ok").is_file() { return Startup::Ready; }
+                return Startup::Failed("新版在界面就绪前退出".into());
+            }
             Err(e) => return Startup::Unconfirmed(format!("无法确认新版状态：{e}")),
             Ok(None) => (),
         }

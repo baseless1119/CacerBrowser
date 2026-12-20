@@ -139,11 +139,36 @@ def discard(profiles: Path, identity_id: str, permanent: bool) -> dict:
 
     # The legacy CLI --purge-profile option includes snapshots. Explicit
     # deletion from the recovery UI below always targets exactly one entry.
+    # Validate and stage everything before permanently removing any directory
+    # so a locked/failing target never leaves snapshots half-deleted.
+    id_key = identity_id.casefold()
     snapshots = [row for row in inventory(profiles)
-                 if row["kind"] == "snapshot" and row["id"] == identity_id]
+                 if row["kind"] == "snapshot" and row["id"].casefold() == id_key]
+    targets = [source]
     for entry in snapshots:
-        purge(profiles, "snapshot", entry["key"])
-    shutil.rmtree(source)
+        snap_path, _ = _resolve(profiles, "snapshot", entry["key"])
+        targets.append(snap_path)
+    staged: list[Path] = []
+    stage_root = Path(tempfile.mkdtemp(prefix=".purge-stage-", dir=profiles.parent))
+    try:
+        for idx, target in enumerate(targets):
+            dest = stage_root / str(idx)
+            target.rename(dest)
+            staged.append(dest)
+    except BaseException:
+        for idx, dest in enumerate(reversed(staged)):
+            orig = targets[len(staged) - 1 - idx]
+            try:
+                if dest.exists() and not orig.exists():
+                    dest.rename(orig)
+            except OSError:
+                pass
+        try:
+            stage_root.rmdir()
+        except OSError:
+            pass
+        raise
+    shutil.rmtree(stage_root, ignore_errors=True)
     return {"deleted": identity_id, "purged": True, "snapshots": len(snapshots)}
 
 

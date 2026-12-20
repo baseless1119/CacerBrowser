@@ -251,9 +251,8 @@ def ensure_password_manager() -> None:
     policies["PasswordManagerEnabled"] = True
     policies["OfferToSaveLogins"] = True
     try:
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(_json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        from .fsutil import write_text_atomic
+        write_text_atomic(path, _json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -300,7 +299,7 @@ def required_font_families(identity) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="cacer-font-preview-") as temporary:
         options = build_launch_options(
             copy.deepcopy(identity), profiles_dir=Path(temporary),
-            proxy_override=preview_proxy)
+            proxy_override=preview_proxy, preview=True)
     options["addons"] = []
     options["exclude_addons"] = list(DefaultAddons)
     options.pop("proxy", None)
@@ -334,14 +333,25 @@ def _windows_known_downloads() -> Optional[Path]:
             0x374DE290, 0x123F, 0x4565,
             (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B),
         )
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_GUID), wintypes.DWORD, wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_wchar_p),
+        ]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
         ptr = ctypes.c_wchar_p()
-        hr = ctypes.windll.shell32.SHGetKnownFolderPath(
+        hr = shell32.SHGetKnownFolderPath(
             ctypes.byref(folder_id), 0, None, ctypes.byref(ptr),
         )
-        if hr == 0 and ptr.value:
-            resolved = Path(ptr.value)
-            ctypes.windll.ole32.CoTaskMemFree(ptr)
-            return resolved
+        try:
+            if hr == 0 and ptr.value:
+                return Path(ptr.value)
+        finally:
+            if ptr.value:
+                ole32.CoTaskMemFree(ptr)
     except Exception:
         pass
     return None
@@ -363,6 +373,7 @@ def build_launch_options(
     profiles_dir: Path = Path("profiles"),
     proxy_override: Optional[str] = None,
     marker_label: Optional[str] = None,
+    preview: bool = False,
 ) -> Dict[str, Any]:
     """All Camoufox() kwargs for launching this identity headed.
 
@@ -392,11 +403,12 @@ def build_launch_options(
         "timezone": identity.geo.timezone,
     }
 
-    downloads_dir = host_downloads_dir()
-    profile = profile_dir(profiles_dir, identity.id, marker_label)
+    downloads_dir = Path.home() / "Downloads" if preview else host_downloads_dir()
+    profile = Path(profiles_dir) / identity.id / "profile" if preview else profile_dir(profiles_dir, identity.id, marker_label)
     staging_dir = profile / ".downloads-staging"
-    shutil.rmtree(staging_dir, ignore_errors=True)
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    if not preview:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
     options: Dict[str, Any] = {
         "fingerprint": identity.fingerprint,
         "config": config,
@@ -477,10 +489,11 @@ def build_launch_options(
         user_prefs["network.proxy.failover_direct"] = False
         user_prefs["network.proxy.socks_remote_dns"] = True
     options["firefox_user_prefs"] = user_prefs
-    # And write the same pins to user.js ourselves: Playwright's
-    # writePreferences does not run on every launch, so the file (and the
-    # USER-level branch it populates) cannot be left to chance.
-    _write_user_js(Path(options["user_data_dir"]), user_prefs)
+    if not preview:
+        # And write the same pins to user.js ourselves: Playwright's
+        # writePreferences does not run on every launch, so the file (and the
+        # USER-level branch it populates) cannot be left to chance.
+        _write_user_js(Path(options["user_data_dir"]), user_prefs)
 
     if proxy_override:
         # Subscription routing: the caller attached this identity to the
@@ -494,6 +507,9 @@ def build_launch_options(
                 f"identity {identity.id} requires a proxy but none is configured"
             )
         options["proxy"] = {"server": identity.proxy_server}
+
+    if preview:
+        return options
 
     # Extension center: one global repository, each identity only records the
     # slugs it skips. The enabled set is mirrored into the profile's

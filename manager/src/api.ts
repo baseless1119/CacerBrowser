@@ -200,6 +200,7 @@ export interface EnvironmentCheck {
   fonts_size: number | null;
   manual_commands: string;
   root: string;
+  data_root?: string;
   checks: Array<{ key: string; label: string; ok: boolean; detail: string }>;
 }
 

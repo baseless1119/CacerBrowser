@@ -82,6 +82,7 @@ const TONE_ICON: Record<DialogTone, string> = {
 
 function TopDialog({ label, onCancel, children }: { label: string; onCancel: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdrop = useRef(false);
   useEffect(() => {
     const el = ref.current!;
     el.showModal();
@@ -96,7 +97,11 @@ function TopDialog({ label, onCancel, children }: { label: string; onCancel: () 
       aria-label={label}
       style={{ border: 0, margin: 0, width: "100%", height: "100%", maxWidth: "none", maxHeight: "none", boxSizing: "border-box", color: "inherit" }}
       onCancel={(e) => { e.preventDefault(); onCancel(); }}
-      onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}
+      onPointerDown={(e) => { pointerDownOnBackdrop.current = e.target === e.currentTarget; }}
+      onClick={(e) => {
+        if (pointerDownOnBackdrop.current && e.target === e.currentTarget) onCancel();
+        pointerDownOnBackdrop.current = false;
+      }}
     >
       <div className="dialog-card">{children}</div>
     </dialog>
@@ -286,8 +291,6 @@ export function ToastHost({ items, onDismiss }: { items: ToastItem[]; onDismiss:
     }
   }, [items.length]);
 
-  if (items.length === 0) return null;
-
   return (
     <div
       ref={ref}
@@ -295,6 +298,7 @@ export function ToastHost({ items, onDismiss }: { items: ToastItem[]; onDismiss:
       popover="manual"
       className="toast-host"
       aria-live="polite"
+      hidden={items.length === 0}
     >
       {items.map((item) => (
         <div key={item.id} className={`toast-item tone-${item.tone}`}>

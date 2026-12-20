@@ -18,6 +18,7 @@ from contextlib import nullcontext
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -401,9 +402,25 @@ def _download(url: str, destination: Path) -> None:
         shutil.copyfileobj(response, handle)
 
 
+_MAX_EXT_UNCOMPRESSED = 512 * 1024 * 1024
+_RESERVED_WIN_NAME = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
+
+
 def _safe_extract(archive: zipfile.ZipFile, target: Path) -> None:
     target = target.resolve()
+    total = 0
     for member in archive.infolist():
+        if (member.external_attr >> 16) & 0o170000 == 0o120000:
+            raise ValueError("压缩包包含不允许的符号链接")
+        raw = member.filename.replace("\\", "/")
+        for part in raw.split("/"):
+            if not part or part == ".":
+                continue
+            if part == ".." or ":" in part or part.endswith((".", " ")) or _RESERVED_WIN_NAME.match(part):
+                raise ValueError("压缩包包含非法路径")
+        total += max(0, int(member.file_size))
+        if total > _MAX_EXT_UNCOMPRESSED:
+            raise ValueError("扩展压缩包解压体积超过限制")
         destination = (target / member.filename).resolve()
         if destination != target and target not in destination.parents:
             raise ValueError("压缩包包含非法路径")
@@ -551,10 +568,16 @@ def _publish_package(root: Path, extracted: Path, target: Path, entry: dict) -> 
         extracted.rename(target)
         _upsert(root, entry)
     except BaseException:
-        if target.exists():
-            target.rename(extracted)
-        if old.exists():
-            old.rename(target)
+        try:
+            if target.exists():
+                target.rename(extracted)
+        except OSError:
+            pass
+        try:
+            if old.exists() and not target.exists():
+                old.rename(target)
+        except OSError:
+            pass
         raise
     finally:
         # A backup left by a failed rollback must not be discarded.
@@ -584,8 +607,10 @@ def remove_extension(profiles_dir: Path, slug: str) -> Dict[str, Any]:
 
 def _upsert(root: Path, entry: Dict[str, Any]) -> None:
     _check_id(entry["addon_id"])
-    items = [item for item in _load_registry(root) if item.get("slug") != entry["slug"]]
-    if any(item.get("addon_id") == entry["addon_id"] for item in items):
+    slug_key = str(entry["slug"]).casefold()
+    addon_key = str(entry["addon_id"]).casefold()
+    items = [item for item in _load_registry(root) if str(item.get("slug") or "").casefold() != slug_key]
+    if any(str(item.get("addon_id") or "").casefold() == addon_key for item in items):
         raise ValueError("相同 ID 的扩展已存在，请先核对扩展来源")
     items.append(entry)
     _save_registry(root, items)

@@ -84,7 +84,7 @@ export default function SettingsView(props: {
     ++request.current;
     setProxyTesting(false);
     setProxyHint(null);
-  }, [proxyDraft, props.tab]);
+  }, [props.tab]);
 
   async function testDraftProxy() {
     if (!proxyDraft.trim() || proxyTesting) return;

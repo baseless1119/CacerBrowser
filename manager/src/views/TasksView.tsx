@@ -79,7 +79,7 @@ export default function TasksView(props: {
               {props.installing ? "正在提交…" : props.pending.kind === "patch" ? "确认安装并重启" : "退出并启动安装程序"}
             </button>
             <button className="secondary" disabled={props.installing} onClick={props.onLater}>稍后安装</button>
-            {props.error && <button className="secondary" disabled={props.busy} onClick={props.onRetry}>重新检查更新包</button>}
+            {props.error && <button className="secondary" disabled={props.busy} onClick={props.onRetry}>重新下载更新包</button>}
           </div>
         </section>
       )}

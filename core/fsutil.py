@@ -26,6 +26,14 @@ def file_lock(path: Path, timeout: float = 60):
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError as exc:
+                import errno
+                if os.name == "nt":
+                    # msvcrt.locking raises EACCES / EDEADLK on contention; fail fast on others.
+                    contention = exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or getattr(exc, "winerror", None) in (32, 33)
+                else:
+                    contention = exc.errno in (errno.EACCES, errno.EAGAIN)
+                if not contention:
+                    raise
                 if time.monotonic() >= deadline:
                     raise TimeoutError("另一个操作正在进行，请稍后重试") from exc
                 time.sleep(0.04)

@@ -171,7 +171,7 @@ export default function App() {
   const currentDraft = editTarget ?? pausedEdit;
   const editDirty = !!currentDraft && JSON.stringify(editSnapshot(currentDraft)) !== JSON.stringify({ choice: editNetChoice, data: editForm });
   const createDirty = (hasDraft || showCreate) &&
-    (netChoice !== "direct" || JSON.stringify(form) !== JSON.stringify(initialCreate.current));
+    (netChoice !== "direct" || JSON.stringify(formDataFromCreate(form)) !== JSON.stringify(formDataFromCreate(initialCreate.current)));
   const backgroundWork = !!(extBusy || subBusy || downloadLog.clearing);
   const backgroundRef = useRef(backgroundWork);
   useLayoutEffect(() => { backgroundRef.current = backgroundWork; }, [backgroundWork]);
@@ -190,6 +190,22 @@ export default function App() {
     setView("recovery");
   }
 
+  const showCreateRef = useRef(showCreate);
+  const editTargetRef = useRef(editTarget);
+  const formRef = useRef(form);
+  const editFormRef = useRef(editForm);
+  const subBusyRef = useRef(subBusy);
+  const extBusyRef = useRef(extBusy);
+  const localClashRef = useRef(localClashConfigs);
+  const extRequest = useRef(0);
+  useLayoutEffect(() => { showCreateRef.current = showCreate; }, [showCreate]);
+  useLayoutEffect(() => { editTargetRef.current = editTarget; }, [editTarget]);
+  useLayoutEffect(() => { formRef.current = form; }, [form]);
+  useLayoutEffect(() => { editFormRef.current = editForm; }, [editForm]);
+  useLayoutEffect(() => { subBusyRef.current = subBusy; }, [subBusy]);
+  useLayoutEffect(() => { extBusyRef.current = extBusy; }, [extBusy]);
+  useLayoutEffect(() => { localClashRef.current = localClashConfigs; }, [localClashConfigs]);
+
   function acceptList(list: Identity[]) {
     receivedList.current = true;
     setIdentities(list);
@@ -202,6 +218,7 @@ export default function App() {
     setProblems((old) => Object.fromEntries(Object.entries(old).filter(([id, reason]) =>
       list.some((it) => it.id === id) && (reason === "停止失败" ? active.has(id) : !active.has(id))
     )));
+    setPausedEdit((old) => (old && list.some((it) => it.id === old.id) ? old : null));
   }
 
   useEffect(() => {
@@ -259,7 +276,11 @@ export default function App() {
     if (view === "overview" || view === "proxy" || view === "settings") loadData();
   }, [view]);
   useEffect(() => {
-    const block = (event: MouseEvent) => event.preventDefault();
+    const block = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, code, pre, [contenteditable='true'], .selectable")) return;
+      event.preventDefault();
+    };
     document.addEventListener("contextmenu", block);
     return () => document.removeEventListener("contextmenu", block);
   }, []);
@@ -284,9 +305,11 @@ export default function App() {
           const list = await listIdentities();
           if (environmentRef.current?.ready && !refreshQueued.current) acceptList(list);
         } catch (e) {
-          setIdentitiesLoaded(true);
-          setVerified(false);
-          setListError(cleanError(e));
+          if (environmentRef.current?.ready && !refreshQueued.current) {
+            setIdentitiesLoaded(true);
+            setVerified(false);
+            setListError(cleanError(e));
+          }
         }
       }
     })().finally(() => { refreshRequest.current = null; });
@@ -607,6 +630,11 @@ export default function App() {
   }
 
   async function loadFontPlan() {
+    if (!environmentRef.current?.ready && fontIdentity === "__all__") {
+      setFontLoading(false);
+      setFontPlan(null);
+      return;
+    }
     const request = ++fontRequest.current;
     setFontLoading(true);
     try {
@@ -689,7 +717,8 @@ export default function App() {
 
   async function withBusy<T>(key: string, op: () => Promise<T>, errorTitle = "操作失败", refreshList = true): Promise<boolean> {
     if (busyRef.current.has(key) || installing) return false;
-    const target = identities.find((it) => key.endsWith("-" + it.id));
+    const match = /^(?:launch|stop|edit|del|export|clone|cookies|cookies-import)-(.+)$/.exec(key);
+    const target = match ? identities.find((it) => it.id === match[1]) : undefined;
     const action = key.startsWith("launch-") ? "提交启动请求" : errorTitle.replace(/失败$/, "");
     const finish = jobs.start(target ? `${action} · ${displayName(target)}` : action);
     busyRef.current.add(key);
@@ -721,6 +750,8 @@ export default function App() {
   }
 
   async function scanClash() {
+    if (subBusyRef.current) return;
+    subBusyRef.current = "scanning";
     setSubBusy("正在扫描本机代理配置（Clash / v2rayN）…");
     try {
       const configs = (await clashConfigs()).configs;
@@ -731,7 +762,7 @@ export default function App() {
       if (!configs.length) dialogs.showToast("未扫描到本机 Clash / v2rayN 代理配置", "info");
       else setShowClash(true);
     } catch (e) { dialogs.showError(e, "扫描失败"); }
-    finally { setSubBusy(null); }
+    finally { subBusyRef.current = null; setSubBusy(null); }
   }
 
   async function loadData() {
@@ -740,23 +771,32 @@ export default function App() {
   }
   async function loadExtensions() {
     if (!environmentRef.current?.ready) return;
+    const seq = ++extRequest.current;
     try {
-      setExtItems((await extList()).extensions);
+      const res = await extList();
+      if (seq !== extRequest.current) return;
+      setExtItems(res.extensions);
       setExtLoaded(true);
-    } catch (e) { dialogs.showError(e, "读取扩展列表失败"); }
+    } catch (e) {
+      if (seq === extRequest.current) dialogs.showError(e, "读取扩展列表失败");
+    }
   }
 
   function searchExtensions() {
     const query = extQuery.trim();
-    if (!query || extBusy) return;
+    if (!query || extBusyRef.current) return;
+    extBusyRef.current = "search";
     setExtBusy("search");
     extSearch(query, 20)
       .then((data) => { setExtResults(data.results); setExtSearched(true); })
       .catch((e) => dialogs.showError(e, "搜索扩展失败"))
-      .finally(() => setExtBusy(null));
+      .finally(() => { extBusyRef.current = null; setExtBusy(null); });
   }
   function installExtension(slug: string) {
-    setExtBusy(`install-${slug}`);
+    if (extBusyRef.current) return;
+    const key = `install-${slug}`;
+    extBusyRef.current = key;
+    setExtBusy(key);
     extInstall(slug)
       .then(async (item) => {
         await loadExtensions();
@@ -764,15 +804,16 @@ export default function App() {
         dialogs.showToast(`已安装「${item.name}」`);
       })
       .catch((e) => dialogs.showError(e, "安装扩展失败"))
-      .finally(() => setExtBusy(null));
+      .finally(() => { extBusyRef.current = null; setExtBusy(null); });
   }
   async function importExtension(mode: "file" | "dir") {
-    if (extBusy) return;
+    if (extBusyRef.current) return;
     try {
       const chosen = await pickDialog(mode === "file"
         ? { kind: "open_file", title: "选择 Firefox 扩展包", filter: "扩展安装包 (*.xpi;*.zip)|*.xpi;*.zip|所有文件 (*.*)|*.*", defaultDir: "downloads" }
         : { kind: "open_dir", title: "选择已解压的扩展文件夹" });
-      if (!chosen) return;
+      if (!chosen || extBusyRef.current || installing) return;
+      extBusyRef.current = "import";
       setExtBusy("import");
       const item = await extImport(chosen);
       await loadExtensions();
@@ -780,33 +821,39 @@ export default function App() {
     } catch (e) {
       dialogs.showError(e, "导入扩展失败");
     } finally {
+      extBusyRef.current = null;
       setExtBusy(null);
     }
   }
   async function removeExtension(item: ExtensionItem) {
+    if (extBusyRef.current) return;
     const { confirmed } = await dialogs.showConfirm({
       title: "卸载扩展",
       message: `确定卸载「${item.name}」吗？卸载后所有环境都不再加载。`,
       confirmLabel: "卸载",
       danger: true,
     });
-    if (!confirmed) return;
-    setExtBusy(`remove-${item.slug}`);
+    if (!confirmed || extBusyRef.current || installing) return;
+    const key = `remove-${item.slug}`;
+    extBusyRef.current = key;
+    setExtBusy(key);
     extRemove(item.slug)
       .then(async () => {
         await loadExtensions();
         setExtResults((results) => results.map((result) => result.slug === item.slug ? { ...result, installed: false } : result));
       })
       .catch((e) => dialogs.showError(e, "卸载失败"))
-      .finally(() => setExtBusy(null));
+      .finally(() => { extBusyRef.current = null; setExtBusy(null); });
   }
   function toggleEditExtension(slug: string, enabled: boolean) {
-    const disabled = editForm.disabled_extensions ?? [];
-    setEditForm({
-      ...editForm,
-      disabled_extensions: enabled
-        ? disabled.filter((value) => value !== slug)
-        : Array.from(new Set([...disabled, slug])),
+    setEditForm((prev) => {
+      const disabled = prev.disabled_extensions ?? [];
+      return {
+        ...prev,
+        disabled_extensions: enabled
+          ? disabled.filter((value) => value !== slug)
+          : Array.from(new Set([...disabled, slug])),
+      };
     });
   }
 
@@ -839,19 +886,19 @@ export default function App() {
     if (!proxyLoaded && environmentRef.current?.ready) void loadProxy();
   }
   function chooseSubSource(source: string, forEdit: boolean) {
-    if (forEdit) setEditForm({ ...editForm, proxy_source: source, proxy_node: "" });
-    else setForm({ ...form, proxy_source: source || null, proxy_node: null });
-    loadNodes(source);
+    if (forEdit) setEditForm((prev) => ({ ...prev, proxy_source: source, proxy_node: "" }));
+    else setForm((prev) => ({ ...prev, proxy_source: source || null, proxy_node: null }));
+    if (environmentRef.current?.ready) void loadNodes(source);
   }
-  function autoSelectImportedSource(sourceName: string) {
-    if (showCreate && !form.proxy_source) {
+  function autoSelectImportedSource(sourceName: string, nodesAlreadyPublished = false) {
+    if (showCreateRef.current && !formRef.current.proxy_source) {
       setNetChoice("sub");
-      setForm((prev) => ({ ...prev, proxy_source: sourceName, proxy_node: null }));
-      void loadNodes(sourceName);
-    } else if (editTarget && !editLive && !editForm.proxy_source) {
+      setForm((prev) => (prev.proxy_source ? prev : { ...prev, proxy_source: sourceName, proxy_node: null }));
+      if (!nodesAlreadyPublished) void loadNodes(sourceName);
+    } else if (editTargetRef.current && !isActive(editTargetRef.current) && !editFormRef.current.proxy_source) {
       setEditNetChoice("sub");
-      setEditForm((prev) => ({ ...prev, proxy_source: sourceName, proxy_node: "" }));
-      void loadNodes(sourceName);
+      setEditForm((prev) => (prev.proxy_source ? prev : { ...prev, proxy_source: sourceName, proxy_node: "" }));
+      if (!nodesAlreadyPublished) void loadNodes(sourceName);
     }
   }
   async function importSource(kind: "file" | "url" | "text", value: string, label: string) {
@@ -881,14 +928,15 @@ export default function App() {
   }
 
   async function doImport(kind: "file" | "url" | "text", value: string, label = "") {
-    if (subBusy) return false;
+    if (subBusyRef.current) return false;
+    subBusyRef.current = "importing";
     setSubBusy("正在导入订阅…");
     const finish = jobs.start("导入订阅");
     try {
       const result = await importSource(kind, value, label);
       if (!result) { finish("cancelled", "已跳过同名配置"); return false; }
       await loadProxy(result);
-      autoSelectImportedSource(result.name);
+      autoSelectImportedSource(result.name, true);
       const summary = `已导入「${result.label}」（${result.count} 个节点）`;
       finish("done", summary);
       dialogs.showToast(summary);
@@ -897,7 +945,7 @@ export default function App() {
       finish("failed", cleanError(e));
       dialogs.showError(e, "导入订阅失败");
       return false;
-    } finally { setSubBusy(null); }
+    } finally { subBusyRef.current = null; setSubBusy(null); }
   }
   async function importBy(kind: "file" | "url" | "text") {
     if (kind === "file") {
@@ -941,18 +989,21 @@ export default function App() {
   async function importFromClash(config: ClashConfig) {
     const saved = await doImport("file", config.path, (clashLabels[config.path] ?? config.name).trim());
     if (!saved) return;
-    setLocalClashConfigs((old) => old.filter((item) => item.path !== config.path));
+    const next = localClashRef.current.filter((item) => item.path !== config.path);
+    localClashRef.current = next;
+    setLocalClashConfigs(next);
     setClashSelected((old) => old.filter((path) => path !== config.path));
-    setClashFailures((old) => { const next = { ...old }; delete next[config.path]; return next; });
-    if (showCreate || editTarget || localClashConfigs.length === 1) setShowClash(false);
+    setClashFailures((old) => { const nextFailures = { ...old }; delete nextFailures[config.path]; return nextFailures; });
+    if (showCreateRef.current || editTargetRef.current || next.length === 0) setShowClash(false);
   }
   async function importAllClash() {
     const selected = localClashConfigs.filter((c) => clashSelected.includes(c.path));
-    if (subBusy || !selected.length) return;
+    if (subBusyRef.current || !selected.length) return;
+    subBusyRef.current = "batch";
     const failures: Record<string, string> = {};
     const done: string[] = [];
     const finish = jobs.start(`批量导入 ${selected.length} 份配置`);
-    let skipped = localClashConfigs.length - selected.length;
+    let skipped = 0;
     let firstImported = "";
     try {
       for (const config of selected) {
@@ -969,29 +1020,33 @@ export default function App() {
         }
       }
       await loadProxy();
-      const remaining = localClashConfigs.filter((c) => failures[c.path]);
+      const doneSet = new Set(done);
+      const remaining = localClashConfigs.filter((c) => !doneSet.has(c.path));
+      const failedItems = localClashConfigs.filter((c) => failures[c.path]);
       setLocalClashConfigs(remaining);
-      setClashSelected(remaining.map((c) => c.path));
+      setClashSelected(failedItems.map((c) => c.path));
       setClashFailures(failures);
-      if (firstImported) autoSelectImportedSource(firstImported);
-      const summary = `成功 ${done.length} 项，失败 ${remaining.length} 项，跳过 ${skipped} 项`;
-      finish(remaining.length ? "failed" : "done", [summary, ...remaining.map((c) => `${c.name} · ${failures[c.path]}`)].join("\n"));
-      if (!remaining.length) setShowClash(false);
-      dialogs.showToast(summary, remaining.length ? "warning" : "success");
-    } finally { setSubBusy(null); }
+      if (firstImported) autoSelectImportedSource(firstImported, true);
+      const summary = `成功 ${done.length} 项，失败 ${failedItems.length} 项，跳过 ${skipped} 项`;
+      finish(failedItems.length ? "failed" : "done", [summary, ...failedItems.map((c) => `${c.name} · ${failures[c.path]}`)].join("\n"));
+      if (!failedItems.length && !skipped && remaining.length === 0) setShowClash(false);
+      dialogs.showToast(summary, failedItems.length ? "warning" : "success");
+    } finally { subBusyRef.current = null; setSubBusy(null); }
   }
   async function renameSource(source: ProxySource) {
+    if (subBusyRef.current) return;
     const result = await dialogs.showPrompt({
       title: "修改订阅备注",
       fields: [{ key: "label", label: "备注名", defaultValue: source.label, placeholder: "留空恢复默认" }],
       confirmLabel: "保存",
     });
-    if (!result) return;
+    if (!result || subBusyRef.current) return;
+    subBusyRef.current = "rename";
     setSubBusy("正在保存备注名…");
     proxyRename(source.name, result.label ?? "")
       .then(() => loadProxy())
       .catch((e) => dialogs.showError(e, "修改备注失败"))
-      .finally(() => setSubBusy(null));
+      .finally(() => { subBusyRef.current = null; setSubBusy(null); });
   }
   async function refreshSource(source: ProxySource) {
     setSubBusy(`正在更新订阅「${source.label}」…`);
@@ -1013,26 +1068,29 @@ export default function App() {
       confirmLabel: "删除",
       danger: true,
     });
-    if (!confirmed) return;
+    if (!confirmed || subBusyRef.current) return;
+    subBusyRef.current = "delete";
     setSubBusy("正在删除…");
     proxyDelete(source.name)
       .then(() => { publishNodes(source.name); return loadProxy(); })
       .catch((e) => dialogs.showError(e, "删除失败"))
-      .finally(() => setSubBusy(null));
+      .finally(() => { subBusyRef.current = null; setSubBusy(null); });
   }
   async function pickCore() {
+    if (subBusyRef.current) return;
     try {
       const chosen = await pickDialog({
         kind: "open_file",
         title: "选择 mihomo 内核",
         filter: "mihomo 内核 (mihomo.exe)|mihomo.exe|可执行文件 (*.exe)|*.exe",
       });
-      if (!chosen) return;
+      if (!chosen || subBusyRef.current) return;
+      subBusyRef.current = "core";
       setSubBusy("正在检测内核…");
       const core = await proxySetCore(chosen);
       setProxyCore(core);
     } catch (e) { dialogs.showError(e, "设置内核失败"); }
-    finally { setSubBusy(null); }
+    finally { subBusyRef.current = null; setSubBusy(null); }
   }
 
   function showNoteTip(event: ReactMouseEvent<HTMLSpanElement>, note: string) {
@@ -1351,6 +1409,7 @@ export default function App() {
       const created = await cloneIdentity(target.id, result.name);
       showEnvironments({ search: created.id });
       if (editTarget?.id === target.id) setEditTarget(null);
+      if (pausedEdit?.id === target.id) setPausedEdit(null);
       dialogs.showToast(`已复制为「${result.name}」`);
     }, "复制环境失败");
   }
@@ -1359,11 +1418,13 @@ export default function App() {
     if (!editTarget || !editValid) return;
     const target = editTarget;
     const live = editLive;
-    const fingerprintChanged = (editForm.os ?? "") !== target.os || (editForm.country ?? "") !== target.country;
+    const nextOs = editForm.os || target.os;
+    const nextCountry = editForm.country || target.country;
+    const fingerprintChanged = nextOs !== target.os || nextCountry !== target.country;
     if (!live && fingerprintChanged) {
       const { confirmed } = await dialogs.showConfirm({
         title: "确认重建环境？",
-        message: `「${displayName(target)}」将从 ${OS_LABELS[target.os] ?? target.os} · ${target.country} 变为 ${OS_LABELS[editForm.os || ""] ?? editForm.os ?? "自动"} · ${editForm.country || "自动"}。\n\n重建会启用全新的资料目录。原配置和全部浏览资料（包括登录状态）会移入本机快照，可在「回收站与快照」恢复为新环境。每个环境保留最近 3 份快照。`,
+        message: `「${displayName(target)}」将从 ${OS_LABELS[target.os] ?? target.os} · ${target.country} 变为 ${OS_LABELS[nextOs] ?? nextOs} · ${nextCountry}。\n\n重建会启用全新的资料目录。原配置和全部浏览资料（包括登录状态）会移入本机快照，可在「回收站与快照」恢复为新环境。每个环境保留最近 3 份快照。`,
         confirmLabel: "重建并保存",
         danger: true,
       });
@@ -1374,6 +1435,8 @@ export default function App() {
         ? { name: editForm.name, note: editForm.note, ui_locale: editForm.ui_locale, memory_cache: editForm.memory_cache, disabled_extensions: editForm.disabled_extensions ?? [] }
         : {
           ...editForm,
+          os: nextOs,
+          country: nextCountry,
           network: editNetChoice === "direct" ? "direct" : "proxy",
           proxy_server: editNetChoice === "custom" ? editForm.proxy_server : "",
           proxy_source: editNetChoice === "sub" ? editForm.proxy_source : "",
@@ -1382,7 +1445,7 @@ export default function App() {
         };
       if (!live && fingerprintChanged) {
         await rebuildIdentity(target.id, req);
-        setRecoveryNotice({ kind: "snapshot", text: `已重建「${target.name}」，原资料已保存为快照` });
+        setRecoveryNotice({ kind: "snapshot", text: `已重建「${editForm.name?.trim() || target.name}」，原资料已保存为快照` });
       } else {
         await editIdentity(target.id, req);
         dialogs.showToast(live ? "已保存，浏览器设置将在下次启动时生效" : "已保存修改");
@@ -1528,6 +1591,7 @@ export default function App() {
               type="button"
               className="icon-button sidebar-update-btn update-button available"
               disabled={installing}
+              aria-label={`发现新版本 v${update.latest}，点击更新`}
               title={`发现新版本 v${update.latest}（当前 v${appVersion}），点击更新`}
               onClick={() => pendingUpdate || updateState ? setView("tasks") : setShowUpdate(true)}
             >
@@ -1545,6 +1609,7 @@ export default function App() {
             <button
               type="button"
               className="icon-button"
+              aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
               title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             >
@@ -1564,8 +1629,15 @@ export default function App() {
           {pausedEdit && !installing && (
             <div className="work-notice">
               <span>编辑草稿 · {pausedEdit.name}</span>
-              <button className="secondary" onClick={() => openEdit(pausedEdit)}>继续编辑</button>
-              <button className="secondary" onClick={() => setPausedEdit(null)}>放弃</button>
+              <button className="secondary" disabled={!environment?.ready} onClick={() => openEdit(pausedEdit)}>继续编辑</button>
+              <button className="secondary" onClick={async () => {
+                if (editDirty && !(await dialogs.showConfirm({
+                  title: "放弃编辑草稿？", message: "修改尚未保存，确定放弃吗？",
+                  confirmLabel: "放弃修改", cancelLabel: "保留", danger: true,
+                })).confirmed) return;
+                setPausedEdit(null);
+                setEditForm({});
+              }}>放弃</button>
             </div>
           )}
           {recoveryNotice && view === "environments" && (
@@ -1726,7 +1798,7 @@ export default function App() {
                 <button type="button" className="stat-card clickable" onClick={() => showEnvironments()}><span className="stat-icon purple"><LayersIcon size={18} /></span><div><span>全部环境</span><strong>{identities.length}</strong></div></button>
                 <button type="button" className="stat-card clickable" onClick={() => showEnvironments({ filter: "running" })}><span className="stat-icon green"><ActivityIcon size={18} /></span><div><span>正在运行</span><strong>{verified ? confirmedRunning.length : "—"}</strong></div></button>
                 <button type="button" className="stat-card clickable" onClick={() => showEnvironments({ proxy: true })}><span className="stat-icon blue"><NetworkIcon size={18} /></span><div><span>代理环境</span><strong>{proxyEnvs.length}</strong></div></button>
-                <button type="button" className="stat-card clickable" onClick={() => openSettings("runtime")}><span className="stat-icon orange"><CheckShieldIcon size={18} /></span><div><span>运行状态</span><strong className="status-text">{environment?.ready ? "正常" : "待配置"}</strong></div></button>
+                <button type="button" className="stat-card clickable" onClick={() => openSettings("runtime")}><span className="stat-icon orange"><CheckShieldIcon size={18} /></span><div><span>运行状态</span><strong className={`status-text ${environment?.ready ? "" : "warn"}`}>{environment?.ready ? "正常" : "待配置"}</strong></div></button>
               </section>
               <section className="panel panel-pad">
                 <div className="section-title-row block-title-row">
@@ -1856,7 +1928,17 @@ export default function App() {
                 <h3 className="block-title">已分配代理的环境</h3>
                 {proxyEnvs.length === 0
                   ? <div className="empty-mini compact-empty">暂无使用代理的环境</div>
-                  : <div className="sub-list">{proxyEnvs.map((it) => <div className="sub-row" key={it.id}><div className="sub-info"><strong>{it.name || it.id}</strong><span>{it.proxy_node ?? it.proxy_server ?? "代理"}</span></div><span className={`status ${it.running ? "online" : "offline"}`}><i />{it.running ? "运行中" : "已停止"}</span></div>)}</div>}
+                  : <div className="sub-list">{proxyEnvs.map((it) => {
+                    const unk = !verified || isUnknown(it);
+                    const stateClass = unk ? "unknown" : it.status === "starting" ? "starting" : it.running ? "online" : "offline";
+                    const stateLabel = unk ? "待核对" : it.status === "starting" ? "启动中" : it.running ? "运行中" : "已停止";
+                    return (
+                      <div className="sub-row" key={it.id}>
+                        <div className="sub-info"><strong>{displayName(it)}</strong><span>{networkLabel(it)}</span></div>
+                        <span className={`status ${stateClass}`}><i />{stateLabel}</span>
+                      </div>
+                    );
+                  })}</div>}
               </section>
             </>
           )}
@@ -1872,7 +1954,7 @@ export default function App() {
               </div>
               <section className="panel panel-pad">
                 <div className="ext-search">
-                  <input value={extQuery} onChange={(e) => setExtQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") searchExtensions(); }} placeholder="搜索 Firefox 扩展（如 ublock、沉浸式翻译…）" />
+                  <input value={extQuery} onChange={(e) => setExtQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) searchExtensions(); }} placeholder="搜索 Firefox 扩展（如 ublock、沉浸式翻译…）" />
                   <PendingButton className="primary" onClick={searchExtensions} disabled={!!extBusy || !extQuery.trim()} busy={extBusy === "search"} idle="搜索" pending="搜索中…" />
                 </div>
                 {extSearched && (extResults.length === 0
@@ -1989,11 +2071,12 @@ export default function App() {
             data={formDataFromEdit(editForm)}
             netChoice={editNetChoice}
             locked={editLive}
+            isEdit
             sources={proxySourceList}
             nodes={editSubNodes}
             proxyCoreFound={proxyCore?.found}
-            onChange={(patch) => setEditForm({
-              ...editForm,
+            onChange={(patch) => setEditForm((prev) => ({
+              ...prev,
               ...(patch.name !== undefined && { name: patch.name }),
               ...(patch.note !== undefined && { note: patch.note }),
               ...(patch.os !== undefined && { os: patch.os || null }),
@@ -2002,7 +2085,7 @@ export default function App() {
               ...(patch.memory_cache !== undefined && { memory_cache: patch.memory_cache }),
               ...(patch.proxy_node !== undefined && { proxy_node: patch.proxy_node }),
               ...(patch.proxy_server !== undefined && { proxy_server: patch.proxy_server }),
-            })}
+            }))}
             onNetChoice={setEditNetChoice}
             onSelectSource={(src) => chooseSubSource(src, true)}
             onImportSubscription={() => void importBy("url")}

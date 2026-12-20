@@ -26,6 +26,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -33,7 +34,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from .fsutil import file_lock, write_bytes_atomic, write_text_atomic
 
@@ -239,9 +240,68 @@ def _load_yaml_tolerant(yaml_mod, text: str):
 
 
 def _b64_decode_padded(text: str) -> bytes:
-    cleaned = re.sub(r"\s+", "", text).replace("-", "+").replace("_", "/")
+    cleaned = re.sub(r"\s+", "", text).replace("-", "+").replace("_", "/").rstrip("=")
     pad = (-len(cleaned)) % 4
-    return base64.b64decode(cleaned + ("=" * pad))
+    return base64.b64decode(cleaned + ("=" * pad), validate=True)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_port(value: Any) -> Optional[int]:
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def _url_port(parsed: urllib.parse.SplitResult) -> Optional[int]:
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return port if port is not None and 1 <= port <= 65535 else None
+
+
+def _parse_query_raw(query: str) -> Dict[str, str]:
+    """Parse URL query pairs with unquote (preserving literal '+' in base64/reality keys)."""
+    result: Dict[str, str] = {}
+    for pair in (query or "").split("&"):
+        if not pair:
+            continue
+        key, _, val = pair.partition("=")
+        result[urllib.parse.unquote(key)] = urllib.parse.unquote(val)
+    return result
+
+
+def _raw_password(parsed: urllib.parse.SplitResult) -> str:
+    """Reconstruct password when URI userinfo contains ':' (e.g. hy2/trojan user:pass@host)."""
+    if parsed.password is not None:
+        user = urllib.parse.unquote(parsed.username or "")
+        pw = urllib.parse.unquote(parsed.password)
+        return f"{user}:{pw}"
+    return urllib.parse.unquote(parsed.username or "")
+
+
+def _unique_name(base_name: str, assigned: Set[str]) -> str:
+    if base_name not in assigned:
+        assigned.add(base_name)
+        return base_name
+    suffix = 2
+    while f"{base_name}-{suffix}" in assigned:
+        suffix += 1
+    unique = f"{base_name}-{suffix}"
+    assigned.add(unique)
+    return unique
+
+
+def _truthy_flag(val: str) -> bool:
+    return val.strip().lower() in ("1", "true", "yes")
 
 
 def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
@@ -253,19 +313,17 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
     scheme = scheme.lower()
 
     if scheme == "vmess":
+        body = rest.split("#", 1)[0].split("?", 1)[0]
         try:
-            payload = json.loads(_decode_text(_b64_decode_padded(rest)))
+            payload = json.loads(_decode_text(_b64_decode_padded(body)))
         except Exception:
             return None
         if not isinstance(payload, dict):
             return None
         server = str(payload.get("add") or "").strip()
-        try:
-            port = int(payload.get("port") or 0)
-        except (TypeError, ValueError):
-            return None
+        port = _safe_port(payload.get("port"))
         uid = str(payload.get("id") or "").strip()
-        if not server or port <= 0 or not uid:
+        if not server or not port or not uid:
             return None
         name = str(payload.get("ps") or f"VMess-{index}").strip()
         net = str(payload.get("net") or "tcp").lower()
@@ -276,7 +334,7 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
             "server": server,
             "port": port,
             "uuid": uid,
-            "alterId": int(payload.get("aid") or 0),
+            "alterId": _safe_int(payload.get("aid"), 0),
             "cipher": str(payload.get("scy") or "auto"),
             "udp": True,
         }
@@ -285,6 +343,10 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
             sni = str(payload.get("sni") or payload.get("host") or "").strip()
             if sni:
                 proxy["servername"] = sni
+            if payload.get("fp"):
+                proxy["client-fingerprint"] = str(payload["fp"])
+            if _truthy_flag(str(payload.get("insecure") or payload.get("allowInsecure") or "")):
+                proxy["skip-cert-verify"] = True
         if net == "ws":
             proxy["network"] = "ws"
             ws_opts: Dict[str, Any] = {"path": str(payload.get("path") or "/")}
@@ -300,12 +362,12 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
     if scheme == "vless":
         parsed = urllib.parse.urlsplit(raw)
         server = parsed.hostname or ""
-        port = parsed.port or 0
+        port = _url_port(parsed)
         uid = urllib.parse.unquote(parsed.username or "")
-        if not server or port <= 0 or not uid:
+        if not server or not port or not uid:
             return None
-        qs = urllib.parse.parse_qs(parsed.query)
-        q = lambda k, default="": (qs.get(k) or [default])[0]
+        qs = _parse_query_raw(parsed.query)
+        q = lambda k, default="": qs.get(k, default)
         name = urllib.parse.unquote(parsed.fragment or "").strip() or f"VLESS-{index}"
         net = q("type", "tcp").lower()
         sec = q("security", "").lower()
@@ -327,6 +389,8 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
                 proxy["servername"] = sni
             if q("fp"):
                 proxy["client-fingerprint"] = q("fp")
+            if _truthy_flag(q("allowInsecure") or q("insecure")):
+                proxy["skip-cert-verify"] = True
             if sec == "reality":
                 ropts: Dict[str, Any] = {}
                 if q("pbk"):
@@ -347,12 +411,12 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
     if scheme == "trojan":
         parsed = urllib.parse.urlsplit(raw)
         server = parsed.hostname or ""
-        port = parsed.port or 0
-        password = urllib.parse.unquote(parsed.username or "")
-        if not server or port <= 0 or not password:
+        port = _url_port(parsed)
+        password = _raw_password(parsed)
+        if not server or not port or not password:
             return None
-        qs = urllib.parse.parse_qs(parsed.query)
-        q = lambda k, default="": (qs.get(k) or [default])[0]
+        qs = _parse_query_raw(parsed.query)
+        q = lambda k, default="": qs.get(k, default)
         name = urllib.parse.unquote(parsed.fragment or "").strip() or f"Trojan-{index}"
         proxy = {
             "name": name,
@@ -365,7 +429,9 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
         sni = q("sni") or q("peer")
         if sni:
             proxy["sni"] = sni
-        if q("allowInsecure") in ("1", "true"):
+        if q("fp"):
+            proxy["client-fingerprint"] = q("fp")
+        if _truthy_flag(q("allowInsecure") or q("insecure")):
             proxy["skip-cert-verify"] = True
         net = q("type", "tcp").lower()
         if net == "ws":
@@ -374,6 +440,9 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
             if q("host"):
                 ws_opts["headers"] = {"Host": q("host")}
             proxy["ws-opts"] = ws_opts
+        elif net == "grpc" and q("serviceName"):
+            proxy["network"] = "grpc"
+            proxy["grpc-opts"] = {"grpc-service-name": q("serviceName")}
         return proxy
 
     if scheme == "ss":
@@ -399,10 +468,12 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
         if ":" not in userinfo or ":" not in hostport:
             return None
         cipher, password = userinfo.split(":", 1)
+        cipher = urllib.parse.unquote(cipher)
+        password = urllib.parse.unquote(password)
         parsed_hp = urllib.parse.urlsplit(f"ss://{hostport}")
         server = parsed_hp.hostname or ""
-        port = parsed_hp.port or 0
-        if not server or port <= 0 or not cipher:
+        port = _url_port(parsed_hp)
+        if not server or not port or not cipher:
             return None
         return {
             "name": name,
@@ -417,12 +488,12 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
     if scheme in ("hysteria2", "hy2"):
         parsed = urllib.parse.urlsplit(raw)
         server = parsed.hostname or ""
-        port = parsed.port or 0
-        password = urllib.parse.unquote(parsed.username or "")
-        if not server or port <= 0 or not password:
+        port = _url_port(parsed)
+        password = _raw_password(parsed)
+        if not server or not port or not password:
             return None
-        qs = urllib.parse.parse_qs(parsed.query)
-        q = lambda k, default="": (qs.get(k) or [default])[0]
+        qs = _parse_query_raw(parsed.query)
+        q = lambda k, default="": qs.get(k, default)
         name = urllib.parse.unquote(parsed.fragment or "").strip() or f"Hysteria2-{index}"
         proxy = {
             "name": name,
@@ -433,7 +504,7 @@ def _parse_share_uri(uri: str, index: int) -> Optional[Dict[str, Any]]:
         }
         if q("sni"):
             proxy["sni"] = q("sni")
-        if q("insecure") in ("1", "true"):
+        if _truthy_flag(q("insecure") or q("allowInsecure")):
             proxy["skip-cert-verify"] = True
         if q("obfs"):
             proxy["obfs"] = q("obfs")
@@ -457,16 +528,12 @@ def _parse_uri_lines(text: str) -> Optional[Dict[str, Any]]:
             pass
     for candidate in candidates:
         proxies: List[Dict[str, Any]] = []
-        seen_names: Dict[str, int] = {}
+        assigned_names: Set[str] = set()
         for line in candidate.splitlines():
             item = _parse_share_uri(line, len(proxies) + 1)
             if not item:
                 continue
-            base_name = item["name"]
-            count = seen_names.get(base_name, 0) + 1
-            seen_names[base_name] = count
-            if count > 1:
-                item["name"] = f"{base_name}-{count}"
+            item["name"] = _unique_name(item["name"], assigned_names)
             proxies.append(item)
         if proxies:
             return {"proxies": proxies}
@@ -474,40 +541,46 @@ def _parse_uri_lines(text: str) -> Optional[Dict[str, Any]]:
 
 
 def parse_v2rayn_db(db_path: Path) -> Dict[str, Any]:
-    """Read proxy nodes from v2rayN's `guiNDB.db` SQLite database."""
+    """Read proxy nodes from v2rayN's `guiNDB.db` SQLite database (v6 & v7 schemas)."""
     if not db_path.is_file():
         raise ValueError(f"找不到 v2rayN 数据库：{db_path}")
-    type_map = {1: "vmess", 3: "ss", 4: "socks5", 5: "vless", 6: "trojan", 7: "hysteria2", 9: "http"}
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(ProfileItem)").fetchall()}
-        if not cols:
-            raise ValueError("不是有效的 v2rayN guiNDB.db（缺少 ProfileItem 表）")
-        rows = conn.execute("SELECT * FROM ProfileItem").fetchall()
-    finally:
-        conn.close()
+    # v2rayN EConfigType: 1=VMess, 3=Shadowsocks, 4=SOCKS, 5=VLESS, 6=Trojan,
+    # 7=Hysteria2, 8=TUIC, 9=WireGuard, 10=HTTP.
+    type_map = {1: "vmess", 3: "ss", 4: "socks5", 5: "vless", 6: "trojan", 7: "hysteria2", 10: "http"}
+    with tempfile.TemporaryDirectory(prefix="cacer-v2rayn-") as tmp:
+        copy = Path(tmp) / "guiNDB.db"
+        shutil.copy2(db_path, copy)
+        for suffix in ("-wal", "-shm"):
+            sidecar = db_path.with_name(db_path.name + suffix)
+            if sidecar.is_file():
+                shutil.copy2(sidecar, copy.with_name(copy.name + suffix))
+        conn = sqlite3.connect(str(copy))
+        conn.row_factory = sqlite3.Row
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(ProfileItem)").fetchall()}
+            if not cols:
+                raise ValueError("不是有效的 v2rayN guiNDB.db（缺少 ProfileItem 表）")
+            rows = conn.execute("SELECT * FROM ProfileItem").fetchall()
+        finally:
+            conn.close()
 
     proxies: List[Dict[str, Any]] = []
-    seen_names: Dict[str, int] = {}
+    assigned_names: Set[str] = set()
     for row in rows:
         data = dict(row)
-        ptype = type_map.get(int(data.get("ConfigType") or 0))
+        ptype = type_map.get(_safe_int(data.get("ConfigType"), 0))
         if not ptype:
             continue
         server = str(data.get("Address") or "").strip()
-        try:
-            port = int(data.get("Port") or 0)
-        except (TypeError, ValueError):
-            continue
-        if not server or port <= 0:
+        port = _safe_port(data.get("Port"))
+        if not server or not port:
             continue
         base_name = str(data.get("Remarks") or f"{ptype.upper()}-{len(proxies) + 1}").strip()
-        cnt = seen_names.get(base_name, 0) + 1
-        seen_names[base_name] = cnt
-        name = base_name if cnt == 1 else f"{base_name}-{cnt}"
+        name = _unique_name(base_name, assigned_names)
 
-        uid = str(data.get("Id") or "").strip()
+        # v2rayN v7.x moved credentials from Id -> Password and SOCKS/HTTP user from Security -> Username.
+        uid = str(data.get("Password") or data.get("Id") or "").strip()
+        username = str(data.get("Username") or data.get("Security") or "").strip()
         sec = str(data.get("Security") or "").strip()
         stream_sec = str(data.get("StreamSecurity") or "").strip().lower()
         net = str(data.get("Network") or "tcp").strip().lower()
@@ -519,7 +592,7 @@ def parse_v2rayn_db(db_path: Path) -> Dict[str, Any]:
         if ptype == "vmess":
             if not uid:
                 continue
-            proxy.update({"uuid": uid, "alterId": int(data.get("AlterId") or 0), "cipher": sec or "auto", "udp": True})
+            proxy.update({"uuid": uid, "alterId": _safe_int(data.get("AlterId"), 0), "cipher": sec or "auto", "udp": True})
         elif ptype == "vless":
             if not uid:
                 continue
@@ -532,21 +605,31 @@ def parse_v2rayn_db(db_path: Path) -> Dict[str, Any]:
             proxy.update({"password": uid, "udp": True})
             if sni:
                 proxy["sni"] = sni
+            if data.get("Fingerprint"):
+                proxy["client-fingerprint"] = str(data["Fingerprint"])
         elif ptype == "ss":
-            if not uid or not sec:
+            ss_cipher = str(data.get("Method") or sec or "").strip()
+            if not uid or not ss_cipher:
                 continue
-            proxy.update({"cipher": sec, "password": uid, "udp": True})
+            proxy.update({"cipher": ss_cipher, "password": uid, "udp": True})
         elif ptype == "hysteria2":
             if not uid:
                 continue
             proxy["password"] = uid
             if sni:
                 proxy["sni"] = sni
+            if data.get("Obfs"):
+                proxy["obfs"] = str(data["Obfs"])
+                if data.get("ObfsPassword"):
+                    proxy["obfs-password"] = str(data["ObfsPassword"])
         elif ptype in ("socks5", "http"):
-            if data.get("Security"):
-                proxy["username"] = str(data["Security"])
+            if username:
+                proxy["username"] = username
             if uid:
                 proxy["password"] = uid
+
+        if _truthy_flag(str(data.get("AllowInsecure") or "")):
+            proxy["skip-cert-verify"] = True
 
         if ptype in ("vmess", "vless") and stream_sec in ("tls", "reality"):
             proxy["tls"] = True
@@ -568,7 +651,7 @@ def parse_v2rayn_db(db_path: Path) -> Dict[str, Any]:
             if host:
                 ws_opts["headers"] = {"Host": host}
             proxy["ws-opts"] = ws_opts
-        elif ptype in ("vmess", "vless") and net == "grpc" and path:
+        elif ptype in ("vmess", "vless", "trojan") and net == "grpc" and path:
             proxy["network"] = "grpc"
             proxy["grpc-opts"] = {"grpc-service-name": path}
 
@@ -1148,9 +1231,13 @@ def _cores_dir(root: Path) -> Path:
     return path
 
 
-def _core_paths(root: Path, source_name: str):
-    slug = _sanitize_name(Path(source_name).name)
-    base = _cores_dir(root)
+def _core_paths(root: Path, source_name: str, *, create: bool = True):
+    import hashlib
+    raw_name = Path(source_name).name
+    stem = _sanitize_name(Path(raw_name).stem or raw_name)
+    digest = hashlib.sha256(raw_name.casefold().encode("utf-8")).hexdigest()[:10]
+    slug = f"{stem[:48]}-{digest}"
+    base = _cores_dir(root) if create else Path(root) / "mihomo" / "cores"
     workdir = base / slug
     # The config MUST live inside mihomo's home directory: its control API
     # refuses to load files outside `-d` (unless listed in safe-paths).
@@ -1164,33 +1251,9 @@ def _core_paths(root: Path, source_name: str):
 
 @contextmanager
 def _core_lock(root: Path, timeout: float = 60.0):
-    path = Path(root) / "mihomo" / ".core.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "a+b")
-    locked = False
-    try:
-        if os.name == "nt":
-            import msvcrt
-            deadline = time.time() + timeout
-            while True:
-                handle.seek(0)
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    locked = True
-                    break
-                except OSError:
-                    if time.time() >= deadline:
-                        raise TimeoutError("代理内核正被其他启动操作占用，请稍后重试")
-                    time.sleep(0.1)
+    from .fsutil import file_lock
+    with file_lock(Path(root) / "mihomo" / ".core.lock", timeout=timeout):
         yield
-    finally:
-        if locked:
-            try:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-        handle.close()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1213,14 +1276,21 @@ def _pid_alive(pid: int) -> bool:
         handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
         if not handle:
             return False
-        kernel32.CloseHandle(handle)
-        return True
+        try:
+            exit_code = wintypes.DWORD()
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
     except Exception:
         return False
 
 
 def _load_core_state(root: Path, source_name: str) -> Optional[Dict[str, Any]]:
-    path, *_ = _core_paths(root, source_name)
+    path, *_ = _core_paths(root, source_name, create=False)
     if not path.is_file():
         return None
     try:
@@ -1236,7 +1306,7 @@ def _save_core_state(root: Path, source_name: str, state: Dict[str, Any]) -> Non
 
 
 def _delete_core_state(root: Path, source_name: str) -> None:
-    path, *_ = _core_paths(root, source_name)
+    path, *_ = _core_paths(root, source_name, create=False)
     try:
         path.unlink()
     except OSError:
@@ -1263,7 +1333,8 @@ def _api_call(
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=timeout) as response:
         return int(response.status)
 
 
@@ -1483,34 +1554,37 @@ def _spawn_core(
         log_file.close()
         raise RuntimeError(f"无法启动 mihomo：{exc}") from exc
     state["pid"] = proc.pid
-
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            detail = _tail(log_path)
-            log_file.close()
-            message = f"mihomo 启动失败（退出码 {proc.returncode}）"
-            if detail:
-                message += f"：{detail[-600:]}"
-            raise RuntimeError(message)
-        if _core_alive(state) and all(_wait_port(port, 0.2) for port in ports):
-            log_file.close()
-            _save_core_state(root, source_name, state)
-            return state
-        time.sleep(0.2)
-    stop_mihomo(proc.pid)
-    log_file.close()
-    detail = _tail(log_path)
-    if "Can't find MMDB" in detail:
-        message = (
-            "mihomo 缺少 GeoIP 数据库（Country.mmdb），且无法自动下载；"
-            "请先运行一次 Clash Verge 或手动指定内核"
-        )
-    else:
-        message = "mihomo 启动超时（20 秒）"
-    if detail:
-        message += f"：{detail[-600:]}"
-    raise RuntimeError(message)
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                detail = _tail(log_path)
+                message = f"mihomo 启动失败（退出码 {proc.returncode}）"
+                if detail:
+                    message += f"：{detail[-600:]}"
+                raise RuntimeError(message)
+            if _core_alive(state) and all(_wait_port(port, 0.2) for port in ports):
+                _save_core_state(root, source_name, state)
+                return state
+            time.sleep(0.2)
+        stop_mihomo(proc.pid)
+        detail = _tail(log_path)
+        if "Can't find MMDB" in detail:
+            message = (
+                "mihomo 缺少 GeoIP 数据库（Country.mmdb），且无法自动下载；"
+                "请先运行一次 Clash Verge 或手动指定内核"
+            )
+        else:
+            message = "mihomo 启动超时（20 秒）"
+        if detail:
+            message += f"：{detail[-600:]}"
+        raise RuntimeError(message)
+    except BaseException:
+        if proc.poll() is None:
+            stop_mihomo(proc.pid)
+        raise
+    finally:
+        log_file.close()
 
 
 def acquire_mihomo(
@@ -1654,6 +1728,7 @@ def stop_mihomo(pid: Optional[int]) -> None:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
                 capture_output=True, text=True, timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW,
             )
         else:
             os.kill(int(pid), 15)

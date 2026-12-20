@@ -27,9 +27,14 @@ pub fn acknowledge(root: &Path, session: &str) -> Result<(), String> {
         return Err("新版资源未通过检查，已保留旧版备份".into());
     }
     let marker = root.join(session).join("startup-ok");
-    fs::OpenOptions::new().write(true).create_new(true).open(marker)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| format!("无法确认新版启动，旧版备份已保留。{e}"))
+    if marker.is_file() {
+        return Ok(());
+    }
+    match fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+        Ok(file) => file.sync_all().map_err(|e| format!("无法确认新版启动，旧版备份已保留。{e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker.is_file() => Ok(()),
+        Err(e) => Err(format!("无法确认新版启动，旧版备份已保留。{e}")),
+    }
 }
 
 pub fn notice(root: &Path, data: &Path) -> Option<Value> {

@@ -23,6 +23,7 @@ export function IdentityFormFields({
   data,
   netChoice,
   locked = false,
+  isEdit = false,
   sources,
   nodes,
   proxyCoreFound,
@@ -38,6 +39,7 @@ export function IdentityFormFields({
   data: IdentityFormData;
   netChoice: NetChoice;
   locked?: boolean;
+  isEdit?: boolean;
   sources: ProxySource[];
   nodes: ProxyNode[];
   proxyCoreFound?: boolean;
@@ -100,7 +102,7 @@ export function IdentityFormFields({
             设备系统
           </FieldLabel>
           <select value={data.os} disabled={locked} onChange={(e) => onChange({ os: e.target.value })}>
-            {OS_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            {OS_OPTIONS.filter((o) => !isEdit || o.value !== "").map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </label>
         <label>
@@ -108,7 +110,7 @@ export function IdentityFormFields({
             国家 / 地区
           </FieldLabel>
           <select value={data.country} disabled={locked} onChange={(e) => onChange({ country: e.target.value })}>
-            {COUNTRY_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            {COUNTRY_OPTIONS.filter(([value]) => !isEdit || value !== "").map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
       </div>

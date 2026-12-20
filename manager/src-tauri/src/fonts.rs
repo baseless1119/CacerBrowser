@@ -112,8 +112,19 @@ fn ensure_engine(root: &Path, manifest: &Manifest) -> Result<PathBuf, String> {
     runtime::copy_tree(&runtime::resource_dir(root).join("camoufox"), &staging)?;
     if !staging.join("camoufox.exe").is_file() { return Err("浏览器核心缺失，请重新安装".into()); }
     fs::write(staging.join(".complete"), &manifest.engine_id).map_err(|e| e.to_string())?;
-    if target.exists() { fs::remove_dir_all(&target).map_err(|e| e.to_string())?; }
-    fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    let old = target.with_extension("old");
+    if old.exists() { let _ = fs::remove_dir_all(&old); }
+    let moved_old = if target.exists() {
+        fs::rename(&target, &old).map_err(|e| e.to_string())?;
+        true
+    } else {
+        false
+    };
+    if let Err(err) = fs::rename(&staging, &target) {
+        if moved_old { let _ = fs::rename(&old, &target); }
+        return Err(err.to_string());
+    }
+    if moved_old { let _ = fs::remove_dir_all(&old); }
     Ok(target)
 }
 fn link_tree(source: &Path, target: &Path) -> Result<(), String> {
@@ -159,8 +170,19 @@ pub fn install(root: &Path, ids: &[String], proxy: &str) -> Result<PathBuf, Stri
                 runtime::extract(&archive, &staging.join("files"), pack.asset.unpacked_size)?;
                 runtime::cancelled()?;
                 fs::write(staging.join(".complete"), &pack.asset.sha256).map_err(|e| e.to_string())?;
-                if cache.exists() { fs::remove_dir_all(&cache).map_err(|e| e.to_string())?; }
-                fs::rename(&staging, &cache).map_err(|e| e.to_string())?;
+                let old = cache.with_extension("old");
+                if old.exists() { let _ = fs::remove_dir_all(&old); }
+                let moved_old = if cache.exists() {
+                    fs::rename(&cache, &old).map_err(|e| e.to_string())?;
+                    true
+                } else {
+                    false
+                };
+                if let Err(err) = fs::rename(&staging, &cache) {
+                    if moved_old { let _ = fs::rename(&old, &cache); }
+                    return Err(err.to_string());
+                }
+                if moved_old { let _ = fs::remove_dir_all(&old); }
                 Ok::<_, String>(())
             })();
             if result.is_err() { let _ = fs::remove_dir_all(&staging); }

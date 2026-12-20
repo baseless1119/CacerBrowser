@@ -23,6 +23,7 @@ export default function RecoveryView({ dialogs, pending, onApply, onView, initia
   initialKind: RecoveryEntry["kind"];
 }) {
   const [kind, setKind] = useState(initialKind);
+  useEffect(() => { setKind(initialKind); }, [initialKind]);
   const [entries, setEntries] = useState<RecoveryEntry[]>([]);
   const [asking, setAsking] = useState(false);
   const busy = pending || asking;

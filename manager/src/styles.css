@@ -209,6 +209,7 @@ img.empty-mark { display: block; margin: 0 auto 14px; width: 48px; height: 48px;
 .stat-icon.blue { color: #0284c7; background: rgba(14, 165, 233, 0.12); }
 .stat-icon.orange { color: var(--orange-text); background: var(--orange-soft); }
 .status-text { color: var(--green-text) !important; font-size: 16px !important; }
+.status-text.warn { color: var(--orange-text) !important; }
 
 .panel {
   overflow: hidden; background: var(--surface); border: 1px solid var(--border);
@@ -705,6 +706,7 @@ input:focus, select:focus, textarea:focus { background: var(--surface); border-c
 .danger-primary:hover:not(:disabled) { background: #be123c; }
 
 /* ---- Top-Layer Floating Toasts & Runtime Progress ----------------------- */
+.toast-host[hidden] { display: none; }
 .toast-host {
   position: fixed; inset: auto; top: 5px; left: 50%; transform: translateX(-50%); margin: 0; padding: 0; border: 0;
   background: transparent; overflow: visible; z-index: 9998;

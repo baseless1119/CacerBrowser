@@ -10,22 +10,18 @@ from typing import Dict, List, Optional, Set
 
 
 def _process_snapshot() -> Optional[Set[int]]:
-    """All live PIDs in ONE tasklist call.
-
-    `list` used to run tasklist once per identity; with a few environments
-    that was several processes every polling tick. One snapshot answers every
-    liveness check for the whole command.
-    """
+    """All live PIDs in ONE Toolhelp snapshot (or tasklist fallback off-Windows)."""
+    if os.name == "nt":
+        children = _process_children(include_all=True)
+        return children if isinstance(children, set) else None
     try:
         out = subprocess.run(
             ["tasklist", "/FO", "CSV", "/NH"],
             capture_output=True, text=True, timeout=10,
+            encoding="utf-8", errors="replace",
         )
     except Exception:
         return None
-    # A failed or empty tasklist run must not look like "no processes exist":
-    # every live identity would be pruned in one tick, releasing the proxy
-    # listener under an open browser and leaving every page hanging.
     if out.returncode != 0:
         return None
     pids: Set[int] = set()
@@ -138,11 +134,12 @@ def same_instance(left: Optional[dict], right: Optional[dict]) -> bool:
     return all(left.get(k) == right.get(k) for k in ("pid", "created", "request_id"))
 
 
-def _process_children() -> Dict[int, List[int]]:
+def _process_children(*, include_all: bool = False):
     """Parent -> children map from one Toolhelp snapshot (no child processes)."""
     children: Dict[int, List[int]] = {}
+    all_pids: Set[int] = set()
     if os.name != "nt":
-        return children
+        return all_pids if include_all else children
     try:
         import ctypes
         from ctypes import wintypes
@@ -173,21 +170,23 @@ def _process_children() -> Dict[int, List[int]]:
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         if not snapshot or snapshot == invalid:
-            return children
+            return None if include_all else children
         entry = ProcessEntry32()
         entry.dwSize = ctypes.sizeof(ProcessEntry32)
         try:
             ok = kernel32.Process32First(snapshot, ctypes.byref(entry))
             while ok:
+                child_pid = int(entry.th32ProcessID)
+                all_pids.add(child_pid)
                 children.setdefault(
                     int(entry.th32ParentProcessID), []
-                ).append(int(entry.th32ProcessID))
+                ).append(child_pid)
                 ok = kernel32.Process32Next(snapshot, ctypes.byref(entry))
         finally:
             kernel32.CloseHandle(snapshot)
     except Exception:
-        return {}
-    return children
+        return None if include_all else {}
+    return (all_pids or None) if include_all else children
 
 
 def _kill_tree(pid: int, exclude: Optional[Set[int]] = None) -> bool:
@@ -213,7 +212,13 @@ def _kill_tree(pid: int, exclude: Optional[Set[int]] = None) -> bool:
         if skip:
             return False
         args = ["taskkill", "/F", "/T", "/PID", str(pid)]
-        return subprocess.run(args, capture_output=True, text=True).returncode == 0
+        try:
+            return subprocess.run(
+                args, capture_output=True, text=True, timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
     targets: List[int] = []
     queue = [pid]
     visited = set()
@@ -229,4 +234,10 @@ def _kill_tree(pid: int, exclude: Optional[Set[int]] = None) -> bool:
     args = ["taskkill", "/F"]
     for target in targets:
         args.extend(["/PID", str(target)])
-    return subprocess.run(args, capture_output=True, text=True).returncode == 0
+    try:
+        return subprocess.run(
+            args, capture_output=True, text=True, timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False

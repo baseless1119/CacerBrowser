@@ -273,6 +273,19 @@ fn fetch(root: &Path, info: &UpdateInfo) -> Result<String, String> {
             explicit_proxy: false,
         });
     }
+    let custom_mirror = settings.mirror.trim().trim_end_matches('/');
+    if !custom_mirror.is_empty() {
+        let host = custom_mirror.trim_start_matches("https://");
+        routes.push(crate::downloader::Route {
+            url: format!("{custom_mirror}/{}", info.url),
+            proxy: String::new(),
+            direct: true,
+            label: format!("自定义镜像 {host}"),
+            key: format!("custom-mirror:{custom_mirror}"),
+            is_origin: false,
+            explicit_proxy: false,
+        });
+    }
     for mirror in task::MIRRORS {
         let host = mirror.trim_start_matches("https://");
         routes.push(crate::downloader::Route {
@@ -374,33 +387,43 @@ pub fn install(root: &Path, expected: &str) -> Result<PathBuf, String> {
                 return Err("该补丁与当前浏览器引擎不匹配，请使用完整安装包更新".into());
             }
         }
-        let updater_tmp = std::env::temp_dir().join(format!("cacer-updater-{}.exe", std::process::id()));
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        let updater_dir = std::env::temp_dir().join(format!("cacer-updater-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&updater_dir).map_err(|e| format!("无法准备更新器目录：{e}"))?;
+        let updater_tmp = updater_dir.join("cacer-updater.exe");
         {
             let mut updater_entry = archive.by_name("cacer-updater.exe")
                 .map_err(|_| "补丁包缺少 cacer-updater.exe".to_string())?;
-            let mut out = File::create(&updater_tmp).map_err(|e| format!("无法准备更新器：{e}"))?;
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&updater_tmp)
+                .map_err(|e| format!("无法准备更新器：{e}"))?;
             let mut buf = [0u8; 64 * 1024];
             loop {
                 let n = updater_entry.read(&mut buf).map_err(|e| e.to_string())?;
                 if n == 0 { break; }
                 std::io::Write::write_all(&mut out, &buf[..n]).map_err(|e| e.to_string())?;
             }
+            out.sync_all().map_err(|e| format!("无法刷写更新器：{e}"))?;
         }
+        let patch_arg = strip_verbatim(&path);
         let launch_exe = root.join("cacer-manager.exe");
         Command::new(&updater_tmp)
             .args([
                 "--pid",
                 &std::process::id().to_string(),
                 "--install-dir",
-                &root.to_string_lossy(),
+                &strip_verbatim(root).to_string_lossy(),
                 "--patch",
-                &path.to_string_lossy(),
+                &patch_arg.to_string_lossy(),
                 "--sha256",
                 &info.sha256,
                 "--data-root",
-                &super::storage_root(root).to_string_lossy(),
+                &strip_verbatim(&super::storage_root(root)).to_string_lossy(),
                 "--launch",
-                &launch_exe.to_string_lossy(),
+                &strip_verbatim(&launch_exe).to_string_lossy(),
             ])
             .spawn()
             .map_err(|e| format!("无法启动原地更新器：{e}"))?;
@@ -411,8 +434,25 @@ pub fn install(root: &Path, expected: &str) -> Result<PathBuf, String> {
         return Err("更新包名称无效".into());
     }
     verify_artifact(&path, info.size, &info.sha256, true)?;
-    Command::new(&path).arg("/UPDATE").spawn().map_err(|e| format!("无法启动安装程序：{e}"))?;
+    let installer_arg = strip_verbatim(&path);
+    Command::new(&installer_arg).arg("/UPDATE").spawn().map_err(|e| format!("无法启动安装程序：{e}"))?;
     Ok(path)
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if rest.len() < 248 {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]

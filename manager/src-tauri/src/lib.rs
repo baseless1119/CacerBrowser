@@ -600,9 +600,39 @@ fn run_cli(args: &[&str]) -> Result<Value, String> {
     serde_json::from_str(&stdout).map_err(|e| format!("本地服务返回的数据格式有误：{e}"))
 }
 
+fn validate_id(id: &str) -> Result<&str, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("无效环境 ID".into());
+    }
+    Ok(trimmed)
+}
+
+fn is_read_or_stop_cli(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "list" | "status" | "history" | "proxy-sources" | "proxy-nodes" | "proxy-discover"
+            | "ext-list" | "ext-search" | "recovery-list" | "preview-import"
+            | "preview-import-all" | "font-requirements" | "stop" | "stop-all"
+    )
+}
+
 /// Run the CLI off the async worker so URL downloads cannot stall the UI.
 async fn run_cli_task(args: Vec<String>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let cmd = args.first().map(String::as_str).unwrap_or("");
+        let _guard = if !is_read_or_stop_cli(cmd) {
+            let g = INSTALLING.try_read().map_err(|_| "更新进行中，暂不能修改数据")?;
+            if *g {
+                return Err("更新进行中，暂不能修改数据".into());
+            }
+            Some(g)
+        } else {
+            None
+        };
         let refs: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
         run_cli(&refs)
     })
@@ -688,12 +718,7 @@ fn list_identities_cached() -> Result<Value, String> {
 
 #[tauri::command]
 fn open_profile_dir(id: String) -> Result<(), String> {
-    let trimmed = id.trim();
-    if trimmed.is_empty()
-        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("无效环境 ID".into());
-    }
+    let trimmed = validate_id(&id)?;
     let dir = storage_root(&project_root()).join("profiles").join(trimmed);
     if !dir.is_dir() {
         return Err("找不到该环境的数据目录".into());
@@ -780,7 +805,7 @@ fn environment_check_sync_impl(force_probe: bool) -> Result<Value, String> {
             "label": "Python 依赖包",
             "ok": camoufox_import_ok,
             "detail": if camoufox_import_ok {
-                "该 Python 已安装 camoufox、playwright、fpgen、Pillow、PySocks".to_string()
+                "该 Python 已安装 camoufox、playwright、fpgen、Pillow、PySocks、PyYAML".to_string()
             } else if python_ok {
                 let missing_hint = missing_deps.as_deref().map(|m| format!("（缺少：{m}）")).unwrap_or_default();
                 format!("已检测到本机 Python，但缺少运行依赖{missing_hint}。点「一键安装依赖」将复用此 Python 创建独立环境并安装依赖，无需下载完整 Python 包")
@@ -855,10 +880,8 @@ fn font_overview_sync(identity_id: Option<&str>, country: Option<&str>) -> Resul
     let root = project_root();
     if runtime::manifest(&root).is_err() { return fonts::overview(&root, &Value::Null); }
     let request = if let Some(id) = identity_id {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            return Err("无效环境 ID".into());
-        }
-        run_cli(&["font-requirements", id])?
+        let valid_id = validate_id(id)?;
+        run_cli(&["font-requirements", valid_id])?
     } else {
         serde_json::json!({"country": country, "ui_locale": if country.is_some() { "zh-CN" } else { "" }})
     };
@@ -898,7 +921,7 @@ async fn import_runtime_archive(path: String) -> Result<Value, String> {
 fn open_runtime_downloads_dir() -> Result<Value, String> {
     let dir = runtime::downloads_dir(&project_root());
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载缓存目录：{e}"))?;
-    Command::new("explorer")
+    Command::new("explorer.exe")
         .arg(&dir)
         .spawn()
         .map_err(|e| format!("无法打开下载缓存目录：{e}"))?;
@@ -940,7 +963,8 @@ async fn prepare_runtime(proxy: String) -> Result<Value, String> {
         runtime::operation(|| {
             let root = project_root();
             let env = environment_check_sync()?;
-            let py_ready = env["ready"].as_bool().unwrap_or(false);
+            let py_ready = env["python_detected"].as_bool().unwrap_or(false)
+                && env["dependencies_ready"].as_bool().unwrap_or(false);
             let has_manifest = runtime::manifest(&root).is_ok();
 
             if !py_ready {
@@ -1098,39 +1122,33 @@ async fn create_identity(req: Value) -> Result<Value, String> {
     // `CLI rc=1` failures.
     let mut args: Vec<String> = vec![
         "create".into(),
-        name.clone(),
         "--network".into(),
         network.to_string(),
         "--max-draws".into(),
         "80".into(),
     ];
     if !os.is_empty() {
-        args.push("--os".into());
-        args.push(os.to_string());
+        args.push(format!("--os={os}"));
     }
     if !country.is_empty() {
-        args.push("--country".into());
-        args.push(country.to_string());
+        args.push(format!("--country={country}"));
     }
     if !proxy_server.is_empty() {
-        args.push("--proxy-server".into());
-        args.push(proxy_server.to_string());
+        args.push(format!("--proxy-server={proxy_server}"));
     }
     if !proxy_source.is_empty() && !proxy_node.is_empty() {
-        args.push("--proxy-source".into());
-        args.push(proxy_source.to_string());
-        args.push("--proxy-node".into());
-        args.push(proxy_node.to_string());
+        args.push(format!("--proxy-source={proxy_source}"));
+        args.push(format!("--proxy-node={proxy_node}"));
     }
     if !note.is_empty() {
-        args.push("--note".into());
-        args.push(note.to_string());
+        args.push(format!("--note={note}"));
     }
-    args.push("--ui-locale".into());
-    args.push(ui_locale.to_string());
+    args.push(format!("--ui-locale={ui_locale}"));
     if !memory_cache {
         args.push("--no-memory-cache".into());
     }
+    args.push("--".into());
+    args.push(name);
     run_cli_task(args).await
 }
 
@@ -1138,33 +1156,48 @@ async fn create_identity(req: Value) -> Result<Value, String> {
 fn system_proxy() -> Result<Value, String> {
     // Read the Windows user proxy (WinINET) so the GUI can prefill
     // "use system proxy" for new identities.
-    let out = silent_command("reg")
-        .args([
+    let reg = Path::new("reg");
+    let cwd = Path::new(".");
+    let server = run_output_with_timeout(
+        reg,
+        &[
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
             "/v",
             "ProxyServer",
-        ])
-        .output()
-        .map_err(|e| format!("reg query failed: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let server = text
-        .lines()
-        .find(|l| l.contains("ProxyServer"))
-        .and_then(|l| l.rsplit(|c: char| c.is_whitespace()).next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let out2 = silent_command("reg")
-        .args([
+        ],
+        cwd,
+        Duration::from_secs(5),
+    )
+    .map(|(_, stdout, _)| {
+        stdout
+            .lines()
+            .find(|l| l.contains("ProxyServer"))
+            .and_then(|l| l.split("REG_SZ").nth(1))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    })
+    .unwrap_or_default();
+    let enabled = run_output_with_timeout(
+        reg,
+        &[
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
             "/v",
             "ProxyEnable",
-        ])
-        .output()
-        .map_err(|e| format!("reg query failed: {e}"))?;
-    let text2 = String::from_utf8_lossy(&out2.stdout);
-    let enabled = text2.contains("0x1");
+        ],
+        cwd,
+        Duration::from_secs(5),
+    )
+    .map(|(_, stdout, _)| {
+        stdout
+            .lines()
+            .find(|l| l.contains("ProxyEnable"))
+            .and_then(|l| l.split("REG_DWORD").nth(1))
+            .map(|s| s.trim().eq_ignore_ascii_case("0x1"))
+            .unwrap_or(false)
+    })
+    .unwrap_or(false);
     Ok(serde_json::json!({ "enabled": enabled, "server": server }))
 }
 
@@ -1192,48 +1225,42 @@ fn push_edit_options(req: &Value, args: &mut Vec<String>) -> Result<(), String> 
 
     push_extension_selection(req, args)?;
     if !name.is_empty() {
-        args.push("--name".into());
-        args.push(name.to_string());
+        args.push(format!("--name={name}"));
     }
     // Always forward the note (possibly empty) so it can be cleared.
     if let Some(value) = note {
-        args.push("--note".into());
-        args.push(value.to_string());
+        args.push(format!("--note={value}"));
     }
     if !network.is_empty() {
-        args.push("--network".into());
-        args.push(network.to_string());
+        args.push(format!("--network={network}"));
     }
     if let Some(locale) = ui_locale {
-        args.push("--ui-locale".into());
-        args.push(locale.to_string());
+        args.push(format!("--ui-locale={locale}"));
     }
     if let Some(cache) = memory_cache {
         args.push(if cache { "--memory-cache".to_string() } else { "--no-memory-cache".to_string() });
     }
     // Empty strings explicitly clear a previous subscription selection.
     if let Some(source) = proxy_source {
-        args.push("--proxy-source".into());
-        args.push(source.to_string());
+        args.push(format!("--proxy-source={source}"));
     }
     if let Some(node) = proxy_node {
-        args.push("--proxy-node".into());
-        args.push(node.to_string());
+        args.push(format!("--proxy-node={node}"));
     }
     if clear_proxy {
         args.push("--clear-proxy".into());
     } else if let Some(server) = proxy_server {
         // Only touch routing when the frontend actually sent the field: edits
         // made while the browser is running carry name/note only.
-        args.push("--proxy-server".into());
-        args.push(server.to_string());
+        args.push(format!("--proxy-server={server}"));
     }
     Ok(())
 }
 
 #[tauri::command]
 async fn edit_identity(id: String, req: Value) -> Result<Value, String> {
-    let mut args = vec!["edit".into(), id];
+    let valid_id = validate_id(&id)?.to_string();
+    let mut args = vec!["edit".into(), valid_id];
     push_edit_options(&req, &mut args)?;
     run_cli_task(args).await
 }
@@ -1243,66 +1270,70 @@ async fn reorder_identities(ids: Vec<String>) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("排序列表不能为空".into());
     }
-    run_cli_task(vec!["reorder".into(), "--ids".into(), ids.join(",")]).await
+    for id in &ids {
+        validate_id(id)?;
+    }
+    run_cli_task(vec!["reorder".into(), format!("--ids={}", ids.join(","))]).await
 }
 
 #[tauri::command]
 async fn export_cookies(id: String, output: String) -> Result<Value, String> {
+    let valid_id = validate_id(&id)?.to_string();
     if output.trim().is_empty() { return Err("导出路径不能为空".into()); }
     run_cli_task(vec![
         "cookies".into(),
-        id,
-        "--output".into(),
-        output.trim().to_string(),
+        valid_id,
+        format!("--output={}", output.trim()),
     ])
     .await
 }
 
 #[tauri::command]
 async fn import_cookies(id: String, input: String) -> Result<Value, String> {
+    let valid_id = validate_id(&id)?.to_string();
     if input.trim().is_empty() { return Err("请选择 Cookie 文件".into()); }
     run_cli_task(vec![
         "cookies-import".into(),
-        id,
-        "--input".into(),
-        input.trim().to_string(),
+        valid_id,
+        format!("--input={}", input.trim()),
     ])
     .await
 }
 
 #[tauri::command]
 async fn rebuild_identity(id: String, os: String, country: String, req: Option<Value>) -> Result<Value, String> {
+    let valid_id = validate_id(&id)?.to_string();
     let mut args: Vec<String> =
-        vec!["rebuild".into(), id, "--max-draws".into(), "80".into()];
+        vec!["rebuild".into(), valid_id, "--max-draws".into(), "80".into()];
     if let Some(edits) = req {
         push_edit_options(&edits, &mut args)?;
     }
     if !os.is_empty() {
-        args.push("--os".into());
-        args.push(os);
+        args.push(format!("--os={os}"));
     }
     if !country.is_empty() {
-        args.push("--country".into());
-        args.push(country);
+        args.push(format!("--country={country}"));
     }
     run_cli_task(args).await
 }
 
 #[tauri::command]
 async fn clone_identity(id: String, name: String) -> Result<Value, String> {
+    let valid_id = validate_id(&id)?.to_string();
     let name = name.trim();
     if name.is_empty() {
         return Err("新环境名称不能为空".into());
     }
-    run_cli_task(vec!["clone".into(), id, name.to_string()]).await
+    run_cli_task(vec!["clone".into(), "--".into(), valid_id, name.to_string()]).await
 }
 
 #[tauri::command]
 async fn delete_identity(id: String, purge: bool) -> Result<Value, String> {
+    let valid_id = validate_id(&id)?.to_string();
     if purge {
-        run_cli_task(vec!["delete".into(), id, "--purge-profile".into()]).await
+        run_cli_task(vec!["delete".into(), valid_id, "--purge-profile".into()]).await
     } else {
-        run_cli_task(vec!["delete".into(), id]).await
+        run_cli_task(vec!["delete".into(), valid_id]).await
     }
 }
 
@@ -1351,7 +1382,8 @@ async fn launch_identity(id: String) -> Result<Value, String> {
 
 #[tauri::command]
 async fn stop_identity(id: String) -> Result<Value, String> {
-    run_cli_task(vec!["stop".into(), id]).await
+    let valid_id = validate_id(&id)?.to_string();
+    run_cli_task(vec!["stop".into(), valid_id]).await
 }
 
 #[tauri::command]
@@ -1373,8 +1405,7 @@ async fn proxy_nodes(source: String) -> Result<Value, String> {
     }
     run_cli_task(vec![
         "proxy-nodes".into(),
-        "--source".into(),
-        source.trim().to_string(),
+        format!("--source={}", source.trim()),
     ])
     .await
 }
@@ -1391,23 +1422,18 @@ async fn proxy_import(
     }
     let mut args: Vec<String> = vec![
         "proxy-import".into(),
-        "--conflict".into(),
-        conflict.unwrap_or_else(|| "copy".into()),
-        "--kind".into(),
-        kind,
-        "--value".into(),
-        value.to_string(),
+        format!("--conflict={}", conflict.unwrap_or_else(|| "copy".into())),
+        format!("--kind={kind}"),
+        format!("--value={value}"),
     ];
     if let Some(revision) = expected.filter(|s| !s.is_empty()) {
         args.push(format!("--expected={revision}"));
     }
     if !name.trim().is_empty() {
-        args.push("--name".into());
-        args.push(name.trim().to_string());
+        args.push(format!("--name={}", name.trim()));
     }
     if !label.trim().is_empty() {
-        args.push("--label".into());
-        args.push(label.trim().to_string());
+        args.push(format!("--label={}", label.trim()));
     }
     run_cli_task(args).await
 }
@@ -1419,12 +1445,10 @@ async fn proxy_rename(source: String, label: String) -> Result<Value, String> {
     }
     let mut args: Vec<String> = vec![
         "proxy-rename".into(),
-        "--source".into(),
-        source.trim().to_string(),
+        format!("--source={}", source.trim()),
     ];
     if !label.trim().is_empty() {
-        args.push("--label".into());
-        args.push(label.trim().to_string());
+        args.push(format!("--label={}", label.trim()));
     }
     run_cli_task(args).await
 }
@@ -1436,8 +1460,7 @@ async fn proxy_delete(source: String) -> Result<Value, String> {
     }
     run_cli_task(vec![
         "proxy-delete".into(),
-        "--source".into(),
-        source.trim().to_string(),
+        format!("--source={}", source.trim()),
     ])
     .await
 }
@@ -1449,8 +1472,7 @@ async fn proxy_refresh(source: String) -> Result<Value, String> {
     }
     run_cli_task(vec![
         "proxy-refresh".into(),
-        "--source".into(),
-        source.trim().to_string(),
+        format!("--source={}", source.trim()),
     ])
     .await
 }
@@ -1462,8 +1484,7 @@ async fn proxy_set_core(path: String) -> Result<Value, String> {
     }
     run_cli_task(vec![
         "proxy-set-core".into(),
-        "--path".into(),
-        path.trim().to_string(),
+        format!("--path={}", path.trim()),
     ])
     .await
 }
@@ -1489,8 +1510,7 @@ async fn ext_search(query: String, limit: usize) -> Result<Value, String> {
     }
     run_cli_task(vec![
         "ext-search".into(),
-        "--query".into(),
-        query.to_string(),
+        format!("--query={query}"),
         "--limit".into(),
         limit.clamp(1, 40).to_string(),
     ])
@@ -1504,7 +1524,7 @@ async fn ext_install(slug: String) -> Result<Value, String> {
     if slug.is_empty() {
         return Err("扩展标识不能为空".into());
     }
-    run_cli_task(vec!["ext-install".into(), "--slug".into(), slug.to_string()]).await
+    run_cli_task(vec!["ext-install".into(), format!("--slug={slug}")]).await
 }
 
 /// Async: reads/extracts a local XPI or extension folder.
@@ -1681,7 +1701,7 @@ async fn import_all_data(archive: String, token: String) -> Result<Value, String
 fn open_data_dir() -> Result<Value, String> {
     let dir = storage_root(&project_root());
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
-    Command::new("explorer")
+    Command::new("explorer.exe")
         .arg(&dir)
         .spawn()
         .map_err(|e| format!("无法打开数据目录：{e}"))?;
@@ -1755,12 +1775,17 @@ async fn install_update(app: tauri::AppHandle, expected: String) -> Result<(), S
     Ok(())
 }
 
+static STARTUP_ACKNOWLEDGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[tauri::command]
 async fn update_startup() -> Result<Option<Value>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let root = project_root();
         if let Ok(session) = std::env::var("CACER_UPDATE_SESSION") {
-            startup::acknowledge(&root, &session)?;
+            if !STARTUP_ACKNOWLEDGED.load(std::sync::atomic::Ordering::SeqCst) {
+                startup::acknowledge(&root, &session)?;
+                STARTUP_ACKNOWLEDGED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             Ok(None)
         } else {
             Ok(startup::notice(&root, &storage_root(&root)))

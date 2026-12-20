@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -477,7 +478,8 @@ def _running_ids(profiles_dir: Path) -> List[str]:
         return []
     snapshot = _process_snapshot()
     return [child.name for child in root.iterdir()
-            if child.is_dir() and ((child / "runtime.json").is_file() or profile_busy(child))
+            if child.is_dir() and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", child.name)
+            and (os.path.lexists(child / "runtime.json") or profile_busy(child))
             and runtime_state(root, child.name, snapshot)]
 
 
@@ -616,26 +618,28 @@ def cmd_cookies(args):
                 shutil.copy2(extra, copy.with_name(copy.name + suffix))
         connection = sqlite3.connect(copy)
         try:
+            user_version = int(connection.execute("PRAGMA user_version").fetchone()[0] or 0)
             rows = connection.execute(
                 "SELECT name, value, host, path, expiry, isSecure, isHttpOnly, sameSite"
                 " FROM moz_cookies"
             ).fetchall()
         finally:
             connection.close()
+    is_ms = user_version >= 16
     cookies = [
         {
             "name": name,
             "value": value,
             "domain": host,
             "path": path,
-            "expires": expiry if expiry else -1,
+            "expires": ((expiry // 1000) if is_ms else expiry) if expiry else -1,
             "httpOnly": bool(http_only),
             "secure": bool(secure),
             "sameSite": same_site.get(site, "Lax"),
         }
         for name, value, host, path, expiry, secure, http_only, site in rows
     ]
-    destination.write_text(json.dumps(cookies, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_text_atomic(destination, json.dumps(cookies, ensure_ascii=False, indent=2))
     return _emit({"archive": str(destination), "id": args.id, "count": len(cookies)})
 
 
@@ -712,6 +716,8 @@ def cmd_cookies_import(args):
     connection = sqlite3.connect(database)
     try:
         columns = _ensure_cookies_table(connection)
+        user_version = int(connection.execute("PRAGMA user_version").fetchone()[0] or 0)
+        is_ms = user_version >= 16
         for item in raw:
             if not isinstance(item, dict):
                 skipped += 1
@@ -727,11 +733,15 @@ def cmd_cookies_import(args):
             if exp_raw is None:
                 exp_raw = item.get("expirationDate")
             try:
-                expiry = int(float(exp_raw)) if exp_raw is not None else default_expiry
-            except (TypeError, ValueError):
+                import math
+                exp_val = float(exp_raw) if exp_raw is not None else float(default_expiry)
+                expiry = int(exp_val) if math.isfinite(exp_val) else default_expiry
+            except (TypeError, ValueError, OverflowError):
                 expiry = default_expiry
             if expiry <= 0:
                 expiry = default_expiry
+            if is_ms and expiry < 10_000_000_000:
+                expiry *= 1000
             is_secure = 1 if item.get("secure") else 0
             is_http_only = 1 if item.get("httpOnly") else 0
             same_site = _parse_same_site(item.get("sameSite"))

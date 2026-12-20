@@ -65,3 +65,73 @@ def test_parse_v2rayn_sqlite_db(tmp_path: Path):
         ("美国西岸-Trojan", "trojan"),
     ]
     assert cfg["proxies"][0]["reality-opts"] == {"public-key": "PUB123", "short-id": "1234"}
+
+
+def test_share_uri_preserves_special_chars_and_skips_invalid_lines():
+    lines = "\n".join([
+        "vless://u@bad.example.com:99999#BadPort",
+        "vless://u@good.example.com:443?security=reality&pbk=a+b/c=&sid=01#RealityPlus",
+        "hy2://user:pass@hy2.example.com:443?insecure=true#Hy2UserPass",
+        "ss://2022-blake3-aes-128-gcm:abc%2Bdef%3D@ss.example.com:8388#SS2022",
+        "vmess://" + base64.b64encode(json.dumps({
+            "ps": "US", "add": "1.1.1.1", "port": "443", "id": "id1", "aid": "auto",
+        }).encode()).decode() + "#frag",
+        "trojan://p1@t.example.com:443#US",
+        "trojan://p2@t.example.com:443#US-2",
+    ])
+    cfg = parse_config_text(lines)
+    by_name = {p["name"]: p for p in cfg["proxies"]}
+    assert "BadPort" not in by_name
+    assert by_name["RealityPlus"]["reality-opts"]["public-key"] == "a+b/c="
+    assert by_name["Hy2UserPass"]["password"] == "user:pass"
+    assert by_name["Hy2UserPass"]["skip-cert-verify"] is True
+    assert by_name["SS2022"]["password"] == "abc+def="
+    assert by_name["US"]["alterId"] == 0
+    assert len(cfg["proxies"]) == 6
+    assert len(by_name) == 6
+
+
+def test_parse_v2rayn_v7_schema_and_http_vs_wireguard(tmp_path: Path):
+    db = tmp_path / "gui#NDB.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        """
+        CREATE TABLE ProfileItem (
+            IndexId TEXT, ConfigType INTEGER, Remarks TEXT, Address TEXT, Port INTEGER,
+            Password TEXT, Username TEXT, Security TEXT, Network TEXT, RequestHost TEXT,
+            Path TEXT, StreamSecurity TEXT, Sni TEXT, AllowInsecure TEXT
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO ProfileItem VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("1", 10, "HTTP节点", "http.example.com", 8080, "secret", "alice", "", "", "", "", "", "", ""),
+    )
+    conn.execute(
+        "INSERT INTO ProfileItem VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("2", 9, "WG节点", "wg.example.com", 51820, "privkey", "", "", "", "", "", "", "", ""),
+    )
+    conn.execute(
+        "INSERT INTO ProfileItem VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("3", 5, "VLESS-v7", "v7.example.com", 443, "uuid-v7", "", "none", "tcp", "", "", "tls", "v7.example.com", "true"),
+    )
+    conn.commit()
+    conn.close()
+
+    cfg = parse_v2rayn_db(db)
+    assert [(p["name"], p["type"]) for p in cfg["proxies"]] == [
+        ("HTTP节点", "http"),
+        ("VLESS-v7", "vless"),
+    ]
+    assert cfg["proxies"][0]["username"] == "alice"
+    assert cfg["proxies"][0]["password"] == "secret"
+    assert cfg["proxies"][1]["uuid"] == "uuid-v7"
+    assert cfg["proxies"][1]["skip-cert-verify"] is True
+
+
+def test_core_paths_do_not_collide_on_60_char_stem(tmp_path: Path):
+    from core.proxy import _core_paths
+    a = _core_paths(tmp_path, "a" * 60 + ".yaml", create=False)[0].name
+    b = _core_paths(tmp_path, "a" * 60 + "-2.yaml", create=False)[0].name
+    assert a != b
+    assert not (tmp_path / "mihomo").exists()

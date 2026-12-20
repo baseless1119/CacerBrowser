@@ -210,7 +210,7 @@ pub fn resolve_python_input(input: &str) -> Result<PathBuf, String> {
 }
 const DEP_CHECK_SCRIPT: &str = r#"import importlib
 missing = []
-for mod in ("camoufox", "playwright", "fpgen", "PIL", "socks"):
+for mod in ("camoufox", "playwright", "fpgen", "PIL", "socks", "yaml"):
     try:
         importlib.import_module(mod)
     except Exception:
@@ -268,8 +268,8 @@ const DIRECT_RUNTIME_PACKAGES: [&str; 6] = [
     "PyYAML",
 ];
 const PYPI_MIRRORS: [(&str, &str, &str); 2] = [
-    ("https://pypi.tuna.tsinghua.edu.cn/simple", "pypi.tuna.tsinghua.edu.cn", "清华镜像"),
-    ("https://mirrors.aliyun.com/pypi/simple/", "mirrors.aliyun.com", "阿里云镜像"),
+    ("https://pypi.tuna.tsinghua.edu.cn/simple", "", "清华镜像"),
+    ("https://mirrors.aliyun.com/pypi/simple/", "", "阿里云镜像"),
 ];
 fn run_cancellable_command(
     program: &Path,
@@ -477,9 +477,9 @@ pub fn setup_local_python(root: &Path, input_path: Option<&str>, proxy: &str) ->
                     args.push("-i".into());
                     args.push((*url).into());
                 }
-                if let Some(host) = trusted_host {
+                if let Some(host) = trusted_host.filter(|h| !h.is_empty()) {
                     args.push("--trusted-host".into());
-                    args.push((*host).into());
+                    args.push(host.into());
                 }
                 if !route_proxy.is_empty() {
                     args.push("--proxy".into());
@@ -744,6 +744,19 @@ pub(crate) fn download(root: &Path, asset: &Asset, proxy: &str, name: &str) -> R
             explicit_proxy: false,
         });
     }
+    let custom_mirror = settings.mirror.trim().trim_end_matches('/');
+    if !custom_mirror.is_empty() {
+        let host = custom_mirror.trim_start_matches("https://");
+        routes.push(crate::downloader::Route {
+            url: format!("{custom_mirror}/{}", asset.url),
+            proxy: String::new(),
+            direct: true,
+            label: format!("自定义镜像 {host}"),
+            key: format!("custom-mirror:{custom_mirror}"),
+            is_origin: false,
+            explicit_proxy: false,
+        });
+    }
     for mirror in MIRRORS {
         let host = mirror.trim_start_matches("https://");
         routes.push(crate::downloader::Route {
@@ -873,7 +886,12 @@ pub fn install(root: &Path, kind: &str, proxy: &str) -> Result<PathBuf, String> 
         "fonts" => (manifest.fonts.as_ref().ok_or("请选择语言字体包")?, engine_dir(root, &manifest), "正在下载浏览器字体"),
         _ => return Err("未知运行时类型".into()),
     };
-    if complete(&target, &asset.sha256) { return Ok(target); }
+    if complete(&target, &asset.sha256)
+        && ((kind == "python" && target.join("python.exe").is_file())
+            || (kind == "fonts" && target.join("camoufox.exe").is_file()))
+    {
+        return Ok(target);
+    }
     let archive = download(root, asset, proxy, label)?;
     progress("正在解压并验证", asset.size, asset.size);
     let staging = target.with_extension("staging");
@@ -885,14 +903,25 @@ pub fn install(root: &Path, kind: &str, proxy: &str) -> Result<PathBuf, String> 
             extract(&archive, &staging.join("fonts"), asset.unpacked_size)?;
         } else {
             extract(&archive, &staging, asset.unpacked_size)?;
-            if !super::run_with_timeout(&staging.join("python.exe"), &["-c", "import camoufox, playwright, fpgen, PIL, socks"], &staging, Duration::from_secs(30)).unwrap_or(false) {
+            if !super::run_with_timeout(&staging.join("python.exe"), &["-c", "import camoufox, playwright, fpgen, PIL, socks, yaml"], &staging, Duration::from_secs(30)).unwrap_or(false) {
                 return Err("Python 依赖验证失败".into());
             }
         }
         cancelled()?;
         fs::write(staging.join(".complete"), &asset.sha256).map_err(|e| e.to_string())?;
-        if target.exists() { fs::remove_dir_all(&target).map_err(|e| e.to_string())?; }
-        fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+        let old = target.with_extension("old");
+        if old.exists() { let _ = fs::remove_dir_all(&old); }
+        let moved_old = if target.exists() {
+            fs::rename(&target, &old).map_err(|e| e.to_string())?;
+            true
+        } else {
+            false
+        };
+        if let Err(err) = fs::rename(&staging, &target) {
+            if moved_old { let _ = fs::rename(&old, &target); }
+            return Err(err.to_string());
+        }
+        if moved_old { let _ = fs::remove_dir_all(&old); }
         let _ = fs::remove_file(&archive);
         Ok(target)
     })();
